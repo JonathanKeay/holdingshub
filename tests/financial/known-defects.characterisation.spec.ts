@@ -19,7 +19,7 @@
 //       (docs/ACCOUNTING.md §15 item 11)
 //   C5  import-time TOT parcel capture ignores earlier resolved TIN parcels
 //   C9  gated row with qty*price+fee = 0 is blocked despite an explicit cash_value
-//   C11 SELL implied FX = cash_value / (qty*price + fee), biased low by the fee
+//   C11 FIXED 2026-09-25: SELL implied FX now cash_value / (qty*price - fee) (was / (qty*price + fee))
 //   C12 cash_ccy outside GBP/USD/EUR produces NaN; the canonical engine then drops it
 // See docs/ACCOUNTING.md §2, §8, §14 and §15 for the surrounding behaviour.
 
@@ -237,9 +237,16 @@ describe(`${KD} C9 (not desired): a gated row with qty*price+fee = 0 is BLOCKED 
 
 // ---------------------------------------------------------------------------
 // C11 — SELL implied FX biased by the fee
+//
+// FIXED 2026-09-25 (approved engine fix). impliedFxFromSellRow now matches the
+// SELL's net cash_value with the net native amount qty*price - fee, instead of
+// settle_value (qty*price + fee), whenever the row has a fee and that net
+// amount is positive. Base-currency (Definition B) figures and cash were
+// never affected and are unchanged. See docs/ACCOUNTING.md §15 item 15 and
+// tests/financial/sell-fee-realised.spec.ts.
 // ---------------------------------------------------------------------------
-describe(`${KD} C11 (not desired): SELL realised-cost conversion uses cash_value / (qty*price + fee)`, () => {
-  it(`${KD} C11: USD asset in a GBP portfolio — implied rate 1192/1510 ≈ 0.78940 (true rate 0.80) understates realised cost`, () => {
+describe('C11 (FIXED 2026-09-25): SELL realised-cost conversion uses cash_value / (qty*price - fee)', () => {
+  it('C11: USD asset in a GBP portfolio — implied rate 1192/1490 = 0.80 (the true rate), not 1192/1510 ≈ 0.78940', () => {
     const h = makeHolding({ asset_id: 'asset-usd', ticker: 'AAPL', currency: 'USD' });
 
     // BUY 10 @ $100, no fee. Native cost $1,000.00.
@@ -255,10 +262,9 @@ describe(`${KD} C11 (not desired): SELL realised-cost conversion uses cash_value
       settle_value: 1510, settle_ccy: 'USD', cash_value: 1192, cash_ccy: 'GBP', cash_fx_to_portfolio: 1192 / 1510,
     }));
 
-    const impliedFx = 1192 / 1510; // 0.789403973...
     expect(h.realised_proceeds).toBeCloseTo(1192, 6);
-    expect(h.realised_cost).toBeCloseTo(1000 * impliedFx, 6); // ≈ 789.40 (at the true rate it would be 800.00)
-    expect(h.realised_value).toBeCloseTo(1192 - 1000 * impliedFx, 6); // ≈ 402.60 (at the true rate it would be 392.00)
+    expect(h.realised_cost).toBeCloseTo(800, 6); // was ≈ 789.40 before the fix
+    expect(h.realised_value).toBeCloseTo(392, 6); // was ≈ 402.60 before the fix
   });
 });
 

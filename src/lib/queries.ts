@@ -206,11 +206,19 @@ function filterAsOf<T extends { date?: string | null }>(
 // --------------------- Helpers for P&L math ----------------------
 
 /** SELL-row implied FX to convert asset-ccy cost -> cash-ccy:
- * impliedFX = |cash_value| / |settle_value|, if both present.
+ * impliedFX = |cash_value| / (qty*price - fee) when the row has a non-zero fee
+ * and that net amount is positive (C11: cash_value is net proceeds, so it must
+ * be matched with the net native amount — settle_value is qty*price + fee and
+ * would bias the rate low by twice the fee).
+ * Otherwise (fee 0, or fee >= gross): |cash_value| / |settle_value|, if both present.
  * Falls back to 1 when currencies match or missing data.
  */
 export function impliedFxFromSellRow(txn: Txn): number {
   const cashAbs   = Math.abs(Number(txn.cash_value)   || 0);
+  const fee       = Number(txn.fee) || 0;
+  const netNative = Math.abs(Number(txn.quantity) || 0) * (Number(txn.price) || 0) - fee;
+  if (fee !== 0 && cashAbs > 0 && netNative > 0) return cashAbs / netNative;
+
   const settleAbs = Math.abs(Number(txn.settle_value) || 0);
   if (cashAbs > 0 && settleAbs > 0) return cashAbs / settleAbs;
 
@@ -288,6 +296,11 @@ export function applyTransactionToHolding(holding: Holding, txn: Txn) {
     if (txn.cash_value != null) {
       proceedsAmount = Math.abs(Number(txn.cash_value) || 0);
       proceedsCcy = (txn.cash_ccy || assetCcy).toUpperCase();
+    } else if (type === 'SELL') {
+      // C11: no explicit cash leg — a SELL's proceeds are net of the fee
+      // (qty*price - fee) in asset ccy, not settle_value (qty*price + fee).
+      proceedsAmount = Math.max(0, qty * price - fee);
+      proceedsCcy = assetCcy;
     } else if (txn.settle_value != null) {
       // No explicit cash leg: treat proceeds as asset-ccy settlement
       proceedsAmount = Math.abs(Number(txn.settle_value) || 0);
