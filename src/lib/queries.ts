@@ -408,6 +408,15 @@ export function applyTransactionToHolding(holding: Holding, txn: Txn) {
     holding.total_cost   -= costOut;
   }
 
+  // C8: an exit larger than the shares held (beyond float residue — the same
+  // 1e-6 tolerance as the snap below) is still reset to zero, but never silently.
+  if ((type === 'SELL' || type === 'TOT') && qty > sharesBefore + 1e-6) {
+    console.warn(
+      `applyTransactionToHolding: ${type} ${txn.id} of ${qty} ${holding.ticker} exceeds the ${sharesBefore} shares held; ` +
+        'the holding is reset to zero.'
+    );
+  }
+
   // Normalise
   if (holding.total_shares <= 1e-6) holding.total_shares = 0;
   if (holding.total_shares === 0) {
