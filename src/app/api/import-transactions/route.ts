@@ -137,6 +137,20 @@ function canonicalizeType(raw: string): CanonicalType | 'TRANSFER_GENERIC' {
 // C17: user-facing reason for an SPL row whose ratio (CSV quantity) is <= 0.
 const SPL_RATIO_REASON = 'Invalid split ratio: SPL quantity must be greater than 0.';
 
+// C3: DIV/INT/DEP always ADD cash — the type sets the direction and the cash
+// engine uses abs(cash_value), so a negative value would silently become an
+// inflow. Such rows are rejected here instead. Negative WIT/FEE (the sign
+// agrees with the type's direction) and signed OTR stay allowed; zero is
+// allowed for every type.
+const NO_NEGATIVE_CASH_TYPES = new Set<CanonicalType | 'TRANSFER_GENERIC'>(['DIV', 'INT', 'DEP']);
+
+function negativeCashReason(type: string, cashValue: number): string {
+  return (
+    `Negative cash_value (${cashValue}) is not allowed for ${type} rows: ${type} always adds cash. ` +
+    'Record a negative adjustment as OTR, or as WIT for money leaving the account.'
+  );
+}
+
 // ---------- CSV row schema ----------
 const transactionSchema = z.object({
   portfolio: z.string().min(1)
@@ -368,6 +382,15 @@ export async function POST(req: NextRequest) {
         if (canonicalizeType(parsed.transaction_type) === 'SPL' && !(Number(parsed.quantity) > 0)) {
           errors.push({ row: rowNum, issues: [{ message: SPL_RATIO_REASON }] });
           invalidSplitRows.push({ row: rowNum, ticker, reason: SPL_RATIO_REASON });
+          continue;
+        }
+
+        // C3: a negative DIV/INT/DEP is reported as an invalid row at preview
+        // and dropped (reported in rejectedRows) at confirm; other rows still
+        // import. See NO_NEGATIVE_CASH_TYPES.
+        const canonicalType = canonicalizeType(parsed.transaction_type);
+        if (NO_NEGATIVE_CASH_TYPES.has(canonicalType) && parsed.cash_value != null && parsed.cash_value < 0) {
+          errors.push({ row: rowNum, issues: [{ message: negativeCashReason(canonicalType, parsed.cash_value) }] });
           continue;
         }
 

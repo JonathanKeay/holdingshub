@@ -14,7 +14,9 @@
 //
 // Defect IDs match the HoldingsHub cleanup discovery plan (2026-09-24):
 //   C1  FIXED 2026-09-24: SELL write-time fallback now uses qty*price - fee (net proceeds)
-//   C3  negative DIV/INT/DEP cash_value increases cash (docs/ACCOUNTING.md §15 item 11)
+//   C3  FIXED AT IMPORT 2026-09-25: negative DIV/INT/DEP cash_value increases cash; the import
+//       route now rejects such rows, but the cash engines below are deliberately unchanged
+//       (docs/ACCOUNTING.md §15 item 11)
 //   C5  import-time TOT parcel capture ignores earlier resolved TIN parcels
 //   C9  gated row with qty*price+fee = 0 is blocked despite an explicit cash_value
 //   C11 SELL implied FX = cash_value / (qty*price + fee), biased low by the fee
@@ -126,8 +128,15 @@ describe('C1 (fixed): BUY/SELL cash fallback — BUY uses G + fee, SELL uses net
 
 // ---------------------------------------------------------------------------
 // C3 — negative DIV/INT/DEP increase cash in BOTH live cash engines
+//
+// FIXED AT THE IMPORT BOUNDARY 2026-09-25 (approved Model A: the type sets the
+// direction). The import route rejects a negative DIV/INT/DEP cash_value
+// (tests/import/import-route.characterisation.spec.ts, "C3" block). The cash
+// engines were deliberately NOT changed, so this engine behaviour still holds
+// for any such row created outside the importer (e.g. direct SQL) and stays
+// pinned here.
 // ---------------------------------------------------------------------------
-describe(`${KD} C3 (not desired): a negative DIV/INT/DEP cash_value increases cash`, () => {
+describe(`${KD} C3 (engine unchanged; blocked at import): a negative DIV/INT/DEP cash_value increases cash`, () => {
   const qMeta = assetMetaFor({ 'cash-gbp': { ticker: 'CASH.GBP', currency: 'GBP' } });
   const sMeta: SAssetMeta = {
     id: 'cash-gbp',
