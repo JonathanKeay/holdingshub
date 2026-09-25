@@ -151,6 +151,17 @@ function negativeCashReason(type: string, cashValue: number): string {
   );
 }
 
+// C4: a FEE is only accepted on a CASH.* ticker. A FEE on a security moves no
+// cash, and the holdings engine would deduct its `fee` column (asset
+// currency) from realised P&L without conversion. Such rows are rejected
+// here; security-related charges are recorded as OTR instead.
+function securityFeeReason(ticker: string): string {
+  return (
+    `FEE rows must use a CASH.* ticker (for example CASH.GBP), not ${ticker}: a FEE on a security ` +
+    'is not supported. Record a charge relating to a security as OTR with a negative cash_value.'
+  );
+}
+
 // ---------- CSV row schema ----------
 const transactionSchema = z.object({
   portfolio: z.string().min(1)
@@ -391,6 +402,13 @@ export async function POST(req: NextRequest) {
         const canonicalType = canonicalizeType(parsed.transaction_type);
         if (NO_NEGATIVE_CASH_TYPES.has(canonicalType) && parsed.cash_value != null && parsed.cash_value < 0) {
           errors.push({ row: rowNum, issues: [{ message: negativeCashReason(canonicalType, parsed.cash_value) }] });
+          continue;
+        }
+
+        // C4: a FEE on a non-CASH.* ticker is rejected the same way as C3
+        // (invalid at preview, rejectedRows at confirm, other rows import).
+        if (canonicalType === 'FEE' && !isCashTicker(ticker)) {
+          errors.push({ row: rowNum, issues: [{ message: securityFeeReason(ticker) }] });
           continue;
         }
 

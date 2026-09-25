@@ -53,6 +53,13 @@
 // the other rows. Negative WIT/FEE and signed OTR stay allowed; zero is
 // allowed for every type. The cash engine is unchanged. See the "C3" describe
 // block below.
+//
+// C4 (FIXED by prevention at import 2026-09-25): a FEE row is accepted only on
+// a CASH.* ticker. A FEE on a security is invalid input: preview counts it as
+// invalid; confirm reports it in rejectedRows and imports the other rows.
+// CASH.* FEE rows are unchanged. The holdings/cash engines are unchanged (T12b
+// remains a separate engine question for legacy/direct-SQL rows). See the
+// "C4" describe block below.
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createImportFake, confirmRequest, toCsv, type Row } from './importRouteHarness';
@@ -1167,5 +1174,116 @@ describe('import — C3: a negative DIV/INT/DEP cash_value is invalid input', ()
       { row: 7, reason: reason('DEP', -50) },
     ]);
     expect(body.message).toBe('Imported 7 transactions. 3 rows rejected — failed validation or portfolio matching (see rejectedRows).');
+  });
+});
+
+// ---------------------------------------------------------------------------
+// C4 (FIXED by prevention at import 2026-09-25). A FEE on a security (any
+// non-CASH.* ticker) is rejected: it would move no cash, and the holdings
+// engine would deduct its fee column (asset currency) from realised P&L
+// without conversion. Security-related charges are recorded as OTR. FEE on
+// CASH.* is unchanged. Engines unchanged (T12b stays a separate question for
+// legacy/direct-SQL rows).
+// ---------------------------------------------------------------------------
+
+describe('import — C4: a FEE on a security (non-CASH.* ticker) is invalid input', () => {
+  const reason = (ticker: string) =>
+    `FEE rows must use a CASH.* ticker (for example CASH.GBP), not ${ticker}: a FEE on a security ` +
+    'is not supported. Record a charge relating to a security as OTR with a negative cash_value.';
+
+  async function previewCsv(rows: CsvRow[]) {
+    const fake = createImportFake({ portfolios: PORTFOLIOS, assets: ASSETS, asset_aliases: [], fx_rates: FX_RATES });
+    h.client = fake.client;
+    const fd = new FormData();
+    fd.append('file', new File([toCsv(COLUMNS, rows.map((r) => COLUMNS.map((c) => r[c] ?? '')))], 'import.csv', { type: 'text/csv' }));
+    const res = await POST(new Request('http://localhost/api/import-transactions?stage=preview', { method: 'POST', body: fd }) as unknown as Parameters<typeof POST>[0]);
+    return { status: res.status, body: await res.json(), fake };
+  }
+
+  const BUY = gbp({ ticker: 'VOD.L', transaction_type: 'BUY', quantity: 1, price: 10, fee: 0, cash_value: 10 });
+  const usdBook = (o: CsvRow): CsvRow => ({ portfolio: 'US Book', date_time: NO_CACHE_DATE, ...o });
+
+  it.each([
+    ['same currency: VOD.L, GBP portfolio', gbp({ ticker: 'VOD.L', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -5 }), 'VOD.L'],
+    ['cross currency: AAPL, GBP portfolio', gbp({ ticker: 'AAPL', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -4 }), 'AAPL'],
+    ['amount in the fee column: q 0, price 0, fee 5', gbp({ ticker: 'AAPL', transaction_type: 'FEE', quantity: 0, price: 0, fee: 5, cash_value: -4 }), 'AAPL'],
+    ['lower-case type and ticker', gbp({ ticker: 'aapl', transaction_type: 'fee', quantity: 1, price: 5, fee: 0, cash_value: -4 }), 'AAPL'],
+    ['USD portfolio: VOD.L in US Book', usdBook({ ticker: 'VOD.L', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -6 }), 'VOD.L'],
+  ])('preview: a security FEE (%s) is counted as invalid with a clear reason', async (_label, row, ticker) => {
+    const { status, body, fake } = await previewCsv([BUY, row]);
+    expect(status).toBe(200);
+    expect(body.validCount).toBe(1);
+    expect(body.invalidCount).toBe(1);
+    expect(body.errors).toEqual([{ row: 3, issues: [{ message: reason(ticker) }] }]);
+    expect(fake.calls.filter((c) => c.op === 'insert')).toEqual([]);
+  });
+
+  it('confirm: a security FEE is reported in rejectedRows and the valid row still imports', async () => {
+    const { status, body, inserted } = await importCsv([gbp({ ticker: 'AAPL', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -4 }), BUY]);
+    expect(status).toBe(200);
+    expect(inserted.map((r) => r.type)).toEqual(['BUY']);
+    expect(body.rejectedRows).toEqual([{ row: 2, reason: reason('AAPL') }]);
+    expect(body.message).toBe('Imported 1 transaction. 1 row rejected — failed validation or portfolio matching (see rejectedRows).');
+  });
+
+  it('confirm: a security FEE with a blank cash_value is rejected by C4 (not reported as a C15 blank-cash skip)', async () => {
+    const { body, inserted } = await importCsv([gbp({ ticker: 'VOD.L', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0 }), BUY]);
+    expect(inserted.map((r) => r.type)).toEqual(['BUY']);
+    expect(body.rejectedRows).toEqual([{ row: 2, reason: reason('VOD.L') }]);
+    expect(body.skippedCashLeg).toEqual([]);
+  });
+
+  it('confirm: a file of only security FEE rows imports nothing (HTTP 400) and reports every row', async () => {
+    const { status, body, fake } = await importCsv([
+      gbp({ ticker: 'VOD.L', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -5 }),
+      gbp({ ticker: 'AAPL', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -4 }),
+    ]);
+    expect(status).toBe(400);
+    expect(fake.transactionInserts).toHaveLength(0);
+    expect(body.errors.map((e: { row: number }) => e.row)).toEqual([2, 3]);
+  });
+
+  it('CASH.* FEE rows import exactly as before (GBP and USD portfolios, positive, negative and lower-case ticker)', async () => {
+    const { status, body, inserted } = await importCsv([
+      gbp({ ticker: 'CASH.GBP', transaction_type: 'FEE', quantity: 1, price: 3.75, fee: 0, cash_value: 3.75 }),
+      gbp({ ticker: 'cash.gbp', transaction_type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -5 }),
+      usdBook({ ticker: 'CASH.USD', transaction_type: 'FEE', quantity: 1, price: 2, fee: 0, cash_value: -2 }),
+    ]);
+    expect(status).toBe(200);
+    expect(body.rejectedRows).toEqual([]);
+    expect(inserted.map(noCreatedAt)).toEqual([
+      expectedRow({ asset_id: 'a-cash-gbp', type: 'FEE', quantity: 1, price: 3.75, fee: 0, cash_value: 3.75, cash_ccy: 'GBP', settle_value: 3.75, settle_ccy: 'GBP', cash_fx_to_portfolio: 1 }),
+      expectedRow({ asset_id: 'a-cash-gbp', type: 'FEE', quantity: 1, price: 5, fee: 0, cash_value: -5, cash_ccy: 'GBP', settle_value: 5, settle_ccy: 'GBP', cash_fx_to_portfolio: -1 }),
+      expectedRow({ portfolio_id: 'p-usd', asset_id: 'a-cash-usd', type: 'FEE', quantity: 1, price: 2, fee: 0, cash_value: -2, cash_ccy: 'USD', settle_value: 2, settle_ccy: 'USD', cash_fx_to_portfolio: -1 }),
+    ]);
+  });
+
+  it('mixed file: every other type on a security (BUY/SELL/DIV/WIT/OTR) and CASH.* FEE import unchanged; only the security FEE rows are rejected', async () => {
+    const rows = [
+      BUY,
+      gbp({ ticker: 'VOD.L', transaction_type: 'FEE', quantity: 1, price: 1, fee: 0, cash_value: -1 }),
+      gbp({ ticker: 'VOD.L', transaction_type: 'SELL', quantity: 1, price: 12, fee: 1, cash_value: 11 }),
+      gbp({ ticker: 'VOD.L', transaction_type: 'DIV', quantity: 1, price: 2.5, fee: 0, cash_value: 2.5 }),
+      gbp({ ticker: 'VOD.L', transaction_type: 'WIT', quantity: 1, price: 1, fee: 0, cash_value: -1 }),
+      gbp({ ticker: 'AAPL', transaction_type: 'OTR', quantity: 1, price: 1.74, fee: 0, cash_value: -1.39 }),
+      gbp({ ticker: 'AAPL', transaction_type: 'FEE', quantity: 0, price: 0, fee: 5, cash_value: -4 }),
+      gbp({ ticker: 'CASH.GBP', transaction_type: 'FEE', quantity: 1, price: 3, fee: 0, cash_value: -3 }),
+      gbp({ ticker: 'VOD.L', transaction_type: 'DIV', quantity: 1, price: 5, fee: 0, cash_value: -5 }),
+    ];
+    const preview = await previewCsv(rows);
+    expect(preview.body.validCount).toBe(6);
+    expect(preview.body.invalidCount).toBe(3);
+    expect(preview.body.errors.map((e: { row: number }) => e.row)).toEqual([3, 8, 10]);
+
+    const { status, body, inserted } = await importCsv(rows);
+    expect(status).toBe(200);
+    expect(inserted.map((r) => [r.type, r.asset_id, r.cash_value])).toEqual([
+      ['BUY', 'a-vod', 10], ['SELL', 'a-vod', 11], ['DIV', 'a-vod', 2.5], ['WIT', 'a-vod', -1], ['OTR', 'a-aapl', -1.39], ['FEE', 'a-cash-gbp', -3],
+    ]);
+    expect(body.rejectedRows).toEqual([
+      { row: 3, reason: reason('VOD.L') },
+      { row: 8, reason: reason('AAPL') },
+      { row: 10, reason: `Negative cash_value (-5) is not allowed for DIV rows: DIV always adds cash. Record a negative adjustment as OTR, or as WIT for money leaving the account.` },
+    ]);
   });
 });
