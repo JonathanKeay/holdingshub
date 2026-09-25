@@ -205,15 +205,18 @@ function filterAsOf<T extends { date?: string | null }>(
 
 // --------------------- Helpers for P&L math ----------------------
 
-/** SELL-row implied FX to convert asset-ccy cost -> cash-ccy:
- * impliedFX = |cash_value| / (qty*price - fee) when the row has a non-zero fee
- * and that net amount is positive (C11: cash_value is net proceeds, so it must
- * be matched with the net native amount — settle_value is qty*price + fee and
- * would bias the rate low by twice the fee).
- * Otherwise (fee 0, or fee >= gross): |cash_value| / |settle_value|, if both present.
- * Falls back to 1 when currencies match or missing data.
+/** SELL-row implied FX (asset ccy -> cash ccy) derived from the row alone, or
+ * null when the row carries no usable rate. Priority:
+ *  1. |cash_value| / (qty*price - fee) when the row has a non-zero fee and that
+ *     net amount is positive (C11: cash_value is net proceeds, so it must be
+ *     matched with the net native amount — settle_value is qty*price + fee);
+ *  2. |cash_value| / |settle_value|, if both present (fee 0, or fee >= gross);
+ *  3. |cash_value| / (qty*price - fee) when settle_value is missing (C7);
+ *  4. the row's stored cash_fx_to_portfolio, if positive (C7).
+ * It never returns a guessed 1 (C7) — see applyTransactionToHolding's SELL
+ * branch for the holding-level fallback and the warning-only last resort.
  */
-export function impliedFxFromSellRow(txn: Txn): number {
+export function impliedFxFromSellRowOrNull(txn: Txn): number | null {
   const cashAbs   = Math.abs(Number(txn.cash_value)   || 0);
   const fee       = Number(txn.fee) || 0;
   const netNative = Math.abs(Number(txn.quantity) || 0) * (Number(txn.price) || 0) - fee;
@@ -222,10 +225,17 @@ export function impliedFxFromSellRow(txn: Txn): number {
   const settleAbs = Math.abs(Number(txn.settle_value) || 0);
   if (cashAbs > 0 && settleAbs > 0) return cashAbs / settleAbs;
 
-  const cashCcy   = (txn.cash_ccy   || '').toUpperCase();
-  const settleCcy = (txn.settle_ccy || '').toUpperCase();
-  if (cashCcy && settleCcy && cashCcy === settleCcy) return 1;
-  return 1;
+  if (cashAbs > 0 && netNative > 0) return cashAbs / netNative;
+
+  const storedFx = Number(txn.cash_fx_to_portfolio);
+  if (txn.cash_fx_to_portfolio != null && isFinite(storedFx) && storedFx > 0) return storedFx;
+
+  return null;
+}
+
+/** impliedFxFromSellRowOrNull, or 1 when the row carries no usable rate. */
+export function impliedFxFromSellRow(txn: Txn): number {
+  return impliedFxFromSellRowOrNull(txn) ?? 1;
 }
 
 /** Book cost for a TIN in the ASSET currency (no gbp_value). */
@@ -327,7 +337,30 @@ export function applyTransactionToHolding(holding: Holding, txn: Txn) {
       // Convert cost basis into proceeds currency using SELL’s implied FX (from this row)
       let costBasisCash = costBasisAsset;
       if (proceedsCcy && assetCcy && proceedsCcy !== assetCcy) {
-        const fx = impliedFxFromSellRow(txn);
+        let fx = impliedFxFromSellRowOrNull(txn);
+        // C7: a genuine zero-proceeds disposal has no sale-date rate. Use the
+        // holding's own acquisition rate (base cost / native cost, before this
+        // SELL removes any cost) — only while the base ledger is reliable and
+        // is kept in the proceeds currency.
+        if (
+          fx == null &&
+          proceedsAmount === 0 &&
+          (holding.base_currency || '').toUpperCase() === proceedsCcy &&
+          holding.base_cost_reliable !== false &&
+          holding.base_total_cost != null &&
+          holding.base_total_cost > 0 &&
+          holding.total_cost > 0
+        ) {
+          fx = holding.base_total_cost / holding.total_cost;
+        }
+        // C7 last resort (no rate anywhere): keep 1, but never silently.
+        if (fx == null) {
+          console.warn(
+            `applyTransactionToHolding: no FX rate available for ${assetCcy}->${proceedsCcy} SELL ${txn.id}; ` +
+              'native realised cost converted at 1:1.'
+          );
+          fx = 1;
+        }
         costBasisCash = costBasisAsset * fx;
       }
 
