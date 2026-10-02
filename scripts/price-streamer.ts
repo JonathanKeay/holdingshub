@@ -7,6 +7,7 @@ import 'dotenv/config';
 import os from 'os';
 import { createClient, SupabaseClient } from '@supabase/supabase-js';
 import WebSocket from 'ws';
+import { syncLiveSubscriptions, selectSeedCandidates } from '../src/lib/priceStreamerWatchlist';
 
 // Tuning knobs
 const MIN_ABS_CHANGE = Number(process.env.PRICES_MIN_ABS_CHANGE ?? '0.01'); // $0.01
@@ -189,20 +190,26 @@ async function loadActivePositionTickers(client: SupabaseClient): Promise<{ us: 
 // (kept for potential future use)
 // Removed market open helpers; polling/flush intervals are fixed per simplified model.
 
-async function fetchFinnhubQuote(symbol: string, token?: string): Promise<{ c: number; pc: number } | null> {
-  if (!token) return null;
+// Same as fetchFinnhubQuote, but says why it failed (for seed logging).
+async function fetchFinnhubQuoteResult(symbol: string, token?: string): Promise<{ ok: true; c: number; pc: number } | { ok: false; reason: string }> {
+  if (!token) return { ok: false, reason: 'no FINNHUB_API_KEY' };
   try {
     const url = `https://finnhub.io/api/v1/quote?symbol=${encodeURIComponent(symbol)}&token=${token}`;
     const r = await fetch(url);
-    if (!r.ok) return null;
+    if (!r.ok) return { ok: false, reason: `HTTP ${r.status}` };
     const j = await r.json();
     const c = Number(j?.c || 0);
     const pc = Number(j?.pc || 0);
-    if (!Number.isFinite(c)) return null;
-    return { c, pc };
-  } catch {
-    return null;
+    if (!Number.isFinite(c)) return { ok: false, reason: 'non-numeric quote' };
+    return { ok: true, c, pc };
+  } catch (e) {
+    return { ok: false, reason: e instanceof Error ? e.message : String(e) };
   }
+}
+
+async function fetchFinnhubQuote(symbol: string, token?: string): Promise<{ c: number; pc: number } | null> {
+  const q = await fetchFinnhubQuoteResult(symbol, token);
+  return q.ok ? { c: q.c, pc: q.pc } : null;
 }
 
 async function fetchYahooPrice(ticker: string): Promise<{ price: number; previous_close: number } | null> {
@@ -285,15 +292,30 @@ async function main() {
       for (const [k,v] of Object.entries(next.multiplier)) multiplier[k] = v;
 
       for (const t of nextUS) seenUSTickers.add(t);
+      if (addedUS.length) console.log(`[watchlist] new US tickers: ${addedUS.join(', ')}`);
 
-      // If new US tickers appear (e.g., after imports), seed them soon so UI isn't stale.
-      if (PRICES_SEED_ON_WATCHLIST_CHANGE && addedUS.length > 0) {
+      // Keep live WS subscriptions in step with holdings. If the socket is
+      // down, the reconnect 'open' handler subscribes the current list.
+      const { removed } = syncLiveSubscriptions(ws, subscribedUS, nextUS);
+      for (const t of removed) latest.delete(t);
+
+      // Seed newly-added stale tickers once, and retry any held US ticker
+      // that still has no valid price (e.g. its first quote failed).
+      const toSeed = selectSeedCandidates({
+        held: nextUS,
+        added: addedUS,
+        hasPrice: (t) => pricedTickers.has(t),
+        isStale: (t) => isStale(t, Date.now()),
+      });
+      if (PRICES_SEED_ON_WATCHLIST_CHANGE && toSeed.length > 0) {
         if (watchlistSeedTimer) clearTimeout(watchlistSeedTimer);
         watchlistSeedTimer = setTimeout(() => {
-          seedUSPricesOnce(supabase, addedUS).catch(() => {});
+          seedUSPricesOnce(supabase, toSeed).catch((e) => console.error('[seed] failed', e));
         }, PRICES_WATCHLIST_SEED_DEBOUNCE_MS);
       }
-      } catch { /* ignore transient errors */ }
+    } catch (e) {
+      console.error('[watchlist] refresh failed; keeping previous ticker list', e);
+    }
   }, 120_000);
 
   // Prime existing previous_close values and last written price baselines
@@ -303,10 +325,18 @@ async function main() {
   const prevClose: Record<string, number> = {};
   const lastWritten: Map<string, number> = new Map();
   const lastUpdatedAtMs: Record<string, number> = {};
+  // Tickers known to have a valid (> 0) price in the prices table. This
+  // streamer is the only writer (singleton lock), so no extra DB reads.
+  const pricedTickers = new Set<string>();
+  const isStale = (t: string, nowMs: number) => {
+    const last = lastUpdatedAtMs[t] ?? 0;
+    return !last || (nowMs - last) > PRICES_STARTUP_SEED_MAX_AGE_MS;
+  };
   type CachedRow = { ticker: string; previous_close: number | null; price: number | null; updated_at?: string | null };
   for (const r of (cached as CachedRow[] | null) || []) {
     prevClose[r.ticker] = Number(r.previous_close || 0);
     if (r.price != null) lastWritten.set(r.ticker, Number(r.price));
+    if (Number(r.price) > 0) pricedTickers.add(r.ticker);
     if (r.updated_at) {
       const ms = Date.parse(String(r.updated_at));
       if (Number.isFinite(ms) && ms > 0) lastUpdatedAtMs[r.ticker] = ms;
@@ -320,11 +350,14 @@ async function main() {
   const latest: Map<string, TickerTick> = new Map();
 
   let ws: WebSocket | null = null;
+  let subscribedUS = new Set<string>();
   function connectFinnhub() {
     if (!wsEnabled) return;
     ws = new WebSocket(`wss://ws.finnhub.io?token=${finnhubToken}`);
     ws.on('open', () => {
       // Subscribe to US tickers (stagger to be polite)
+      subscribedUS = new Set(tickersUS);
+      console.log(`[ws] connected; subscribing ${tickersUS.length} US tickers`);
       let i = 0;
       for (const t of tickersUS) {
         setTimeout(() => ws?.send(JSON.stringify({ type: 'subscribe', symbol: t })), i * 10);
@@ -436,7 +469,7 @@ async function main() {
   // Remove US seeding loop
 
   let lastRevalidate = 0;
-  async function persistRows(client: SupabaseClient, rows: PriceRow[], source: string) {
+  async function persistRows(client: SupabaseClient, rows: PriceRow[], source: string): Promise<boolean> {
     const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
   async function upsertWithRetry(table: 'prices', payload: PricesUpsert[], maxRetries?: number): Promise<boolean>;
@@ -482,6 +515,7 @@ async function main() {
         updated_at: r.updated_at,
       }));
       const ok1 = await upsertWithRetry('prices', upserts);
+      if (ok1) for (const r of rows) if (r.price > 0) pricedTickers.add(r.ticker);
 
       // Upsert price_history (daily)
       const hist: PriceHistoryUpsert[] = rows.map(r => ({
@@ -518,8 +552,10 @@ async function main() {
           }
         }
       }
+      return ok1;
     } catch (e) {
       console.error('persistRows error', e);
+      return false;
     }
   }
 
@@ -529,23 +565,24 @@ async function main() {
     if (batch.length === 0) return;
 
     const nowMs = Date.now();
-    const stale = (t: string) => {
-      const last = lastUpdatedAtMs[t] ?? 0;
-      return !last || (nowMs - last) > PRICES_STARTUP_SEED_MAX_AGE_MS;
-    };
 
     // Prefer Finnhub REST for US tickers, but fall back to Yahoo if FINNHUB_API_KEY isn't set.
     const useFinnhub = !!finnhubToken;
     const nowIso = new Date(nowMs).toISOString();
     const rows: PriceRow[] = [];
 
+    const failed: string[] = [];
+
     for (const t of batch) {
-      if (!stale(t)) continue;
+      // Startup seeds stale tickers; a watchlist override is pre-selected by the caller.
+      if (!tickersOverride?.length && !isStale(t, nowMs)) continue;
       const mult = multiplier[t] ?? 1;
+      const rowsBefore = rows.length;
 
       if (useFinnhub) {
-        const q = await fetchFinnhubQuote(t, finnhubToken);
-        if (q) {
+        const q = await fetchFinnhubQuoteResult(t, finnhubToken);
+        if ('reason' in q) failed.push(`${t} (provider=finnhub, status=${q.reason})`);
+        else {
           const price = Number((q.c || 0).toFixed(6));
           const pc = Number((q.pc || 0).toFixed(6)) || (prevClose[t] ?? 0);
           if (price > 0 || pc > 0) {
@@ -557,7 +594,8 @@ async function main() {
         }
       } else {
         const y = await fetchYahooPrice(t);
-        if (y) {
+        if (!y) failed.push(`${t} (provider=yahoo, status=no data)`);
+        else {
           const price = Number((y.price || 0).toFixed(6));
           const pc = Number((y.previous_close || 0).toFixed(6)) || (prevClose[t] ?? 0);
           if (price > 0 || pc > 0) {
@@ -568,12 +606,30 @@ async function main() {
           }
         }
       }
+      if (rows.length === rowsBefore && !failed.some((f) => f.startsWith(`${t} `))) {
+        failed.push(`${t} (provider=${useFinnhub ? 'finnhub' : 'yahoo'}, status=empty quote)`);
+      }
 
       // Polite pause to avoid hammering providers
       await new Promise(r => setTimeout(r, 80));
     }
 
-    if (rows.length) await persistRows(client, rows, useFinnhub ? 'finnhub-seed' : 'yahoo-seed');
+    const source = useFinnhub ? 'finnhub-seed' : 'yahoo-seed';
+    if (rows.length) {
+      const ok = await persistRows(client, rows, source);
+      const valid = rows.filter((r) => r.price > 0);
+      const noCurrent = rows.filter((r) => !(r.price > 0));
+      if (!ok) {
+        console.error(`[seed] quotes fetched but not saved (${source}): ${rows.map((r) => `${r.ticker}=${r.price}`).join(', ')}`);
+      } else {
+        if (valid.length) console.log(`[seed] priced (${source}): ${valid.map((r) => `${r.ticker}=${r.price}`).join(', ')}`);
+        // Previous close saved, but no valid current price: still unpriced, so retried.
+        if (noCurrent.length) {
+          console.warn(`[seed] invalid/no current price, will retry next refresh (${source}): ${noCurrent.map((r) => `${r.ticker} (price=${r.price}, previous_close=${r.previous_close})`).join('; ')}`);
+        }
+      }
+    }
+    if (failed.length) console.warn(`[seed] no price (will retry next refresh if still unpriced): ${failed.join('; ')}`);
   }
 
   // Kick off loops
