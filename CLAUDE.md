@@ -72,3 +72,25 @@ After the audit, produce a proposed phased improvement/rebase plan. Do not imple
 - When several approaches exist, recommend one and explain why.
 - Warn clearly before any action that could affect production or destroy data.
 - Ask before crossing the development/production boundary.
+
+## Broker Ingestion Initiative (agreed 2026-12-14)
+An enhancement to the existing import subsystem — NOT an application redevelopment. HoldingsHub works well today.
+
+Target state (requirements only; each implementation step needs explicit approval):
+- HoldingsHub accepts original broker reports directly; manual upload and automated retrieval feed the same pipeline.
+- IBKR, Trading 212 and eToro have a consistent manual import experience.
+- Previously imported vs genuinely new transactions are identified automatically; year-to-date, historical and overlapping reports are safe to process.
+- No manual row filtering and no manually maintained LastImportedUTC values.
+- Validation, duplicate prevention, import preview and reconciliation are standardised; broker-specific transformation/accounting rules stay isolated in per-broker adapters (shared code stays broker-neutral).
+- Automated retrieval: IBKR and Trading 212 only. eToro: native manual import only (automated eToro retrieval is out of scope).
+- Combine the strengths of the existing importers: IBKR's validated accounting and fail-safe format checks, Trading 212's ID-based de-duplication and overlap handling, eToro's statement reconciliation controls.
+
+Scope discipline:
+- Prefer the simplest reliable solution; reuse existing functionality (import route validation/insert, accounting engine, import page).
+- No speculative features, unnecessary abstraction, extra infrastructure, elaborate configuration interfaces or unrelated improvements.
+- Preserve the accounting engine and existing application behaviour.
+- Label every proposed item **Essential** (safe and correct operation — the only items in the core plan), **Desirable** or **Out of scope** (both recorded separately and need explicit approval).
+
+Reference material:
+- Current Power Query logic (sanitised) and manual procedures: `importers/powerquery/README.md`.
+- Original workbooks, unsanitised definitions, placeholder values and historical evidence: protected DEV evidence store `~/holdingshub-evidence/` (never commit its contents).
