@@ -196,7 +196,9 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 1. **Foundation** (DEV, synthetic tests only), in small batches:
    1. Move the import route's core into a shared function with no behaviour change. **Done** (`ce9a280`).
    2. Database migration (after approval). **Done on DEV** (`de1f71c`).
-   3. Shared pipeline rules (§2, §3, §5–§7).
+   3. Shared pipeline rules (§2, §3, §5–§7), in two parts:
+      - 3a, planning rules: **implemented, awaiting acceptance** (`src/lib/ingest/plan.ts`).
+      - 3b, commit and run handling: not started.
    4. Report storage.
    5. CSV warnings and tick.
    6. ACCOUNTING.md amendment.
@@ -308,3 +310,32 @@ Verification on DEV:
 - the standard test set passes 854
 
 Known limit: a single statement that inserts rows for two different owners could still take two owner locks. No application path does this; the commit function and the CSV import are each scoped to one owner.
+
+**Phase 1, batch 3a: planning rules (2026-12-16), awaiting acceptance.** `src/lib/ingest/plan.ts` is a broker-neutral planner. It contains calculations only:
+- no database, network, clock or randomness
+- it never changes its inputs
+
+It gives every report row exactly one outcome: already imported, adopt, new, deferred, review, acknowledged, or rejected. It also lists the HoldingsHub-side review items, hard stops and holds, and produces a plan fingerprint. Nothing calls it yet. The CSV path, the accounting engine and the database are unchanged.
+
+Decisions made while implementing it, for review:
+- **Exact match.** A match needs all 13 financially relevant stored columns to be equal: portfolio, asset, type, date, quantity, price, fee, cash value and currency, settle value and currency, FX rate, and split factor. Numbers are compared by value, so 1.5 equals "1.50". Notes are not compared. This is stricter than `ingest_commit`'s re-check, which uses 8 columns.
+- **One-to-one adoption.** For each identical set of values, report rows and existing unkeyed rows are paired only when their counts are equal. Otherwise every row involved goes to review. No transaction can be adopted twice.
+- **Stored key format.** ID keys are stored as `id:<adapter key>`. Content keys are stored as `ct:<adapter key>#<n>`. The planner assigns the occurrence number `n`, ordering identical twins by their full content, so report order cannot change the numbering.
+- **Acknowledging a HoldingsHub-only row** uses the key `existing:<transaction id>`.
+- **Near match** (review): the same asset and type, and either the same date, or one day apart with the same amount. The amount is the cash value for cash types, the split factor for SPL, and the quantity otherwise.
+- **Ordering evidence.** An existing row's broker time is known only when this report contains it, as an already-imported or adopted row. A holdings row is held for review when its day involves a SELL, TOT or SPL for that asset and any of these is true:
+  - it has no broker time
+  - an existing same-day row has no broker time, or comes at the same time or later
+  - another new same-day row has the same time, or no time
+- **TIN/TOT on a cash ticker** are treated as holdings rows. This is the cautious choice.
+- **FXM finality.** A business day is a weekday that is not a UK or US market holiday, using the existing holiday calendar. This can only make the wait longer.
+- **Required inputs.** A portfolio without a baseline is a hard stop. Every portfolio transaction must be supplied, with plain `YYYY-MM-DD` dates; a timestamp is a hard stop.
+- **Fingerprint.** SHA-256 of what the plan decides: each row's key, outcome, reason, financial values and notes, adoption targets and their expected values, insertion order, review items, holds, hard stops, covered period, baselines and import positions. It does not depend on the order of the input rows.
+- **Not included:** "import anyway" for pre-baseline rows. It belongs with the import-page work (§9).
+
+Verification: 76 planner tests (`tests/ingest/plan.spec.ts`) cover:
+- every 3a acceptance test
+- the extra safeguards (one-to-one matching, all-field matching, holding a row when ordering evidence is missing, deterministic fingerprint)
+- the planner never changing its input
+
+Deliberately broken versions of the safeguards were each caught by a test. The standard test set passes 930 (854 before, plus 76), with the CSV equivalence snapshots unchanged. The type check passes.
