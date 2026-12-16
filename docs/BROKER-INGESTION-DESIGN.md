@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b next, not started (§16). |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c next, not started (§16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -204,7 +204,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    6. ACCOUNTING.md amendment: **done** 2026-12-16 (§15).
 
    **The shared foundation is complete (2026-12-16), on DEV only.** Nothing from it is on PROD (§15, production prerequisites).
-2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batches 2b–2e to follow (§16).
+2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batches 2c–2e to follow (§16).
 3. **T212 manual import.**
 4. **IBKR + T212 automation on DEV, supervised.** Includes:
    - new T212 keys
@@ -564,13 +564,17 @@ Verification on DEV (2026-12-16):
 **Shared foundation: complete (2026-12-16), on DEV only.** Steps 1.1–1.6 are accepted: `ce9a280`, `de1f71c`, `aba4436`/`ff54ec2`, `3e7f2de`, `2bd2196`, `d00502f` and this amendment.
 
 **Production prerequisites, before any of it reaches PROD** (each needs its own approval):
-1. The migrations `20261217090000`, `20261218090000` and `20261219090000`, applied in order and verified.
+1. Four migrations, applied in this order and each verified:
+   1. `20261217090000_broker_ingestion_foundation` (batch 2)
+   2. `20261218090000_ingest_commit_run_binding` (batch 3b)
+   3. `20261219090000_ingest_commit_broker_id_recheck` (batch 5)
+   4. `20261220090000_ingest_commit_adoption_full_row_check` (step 2, batch 2b)
 2. The report-storage folder and its backup verification (§8).
 3. The read-only `mirror_settle_to_cash` check above, before the first adoption.
 
 **Still outstanding:**
 - Held-run resolution remains Essential before unattended PROD operation (§13).
-- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batch 2a accepted and complete; batch 2b is next and needs its own approval (§16).
+- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batches 2a and 2b accepted and complete; batch 2c is next and needs its own approval (§16).
 
 ## 16. Step 2: native IBKR import
 
@@ -677,7 +681,40 @@ Text.From in split notes is proven only for 0, and for 0.0001 ≤ |n| < 10^15 wi
    - Nothing from such a report is imported.
    - The Excel workbook and the HoldingsHub CSV import remain the fallback. The case is recorded for review, as described under "Known limitations" above.
 
-**Next step: batch 2b** (adoption safeguards). It is not started and needs its own approval. It covers:
-- the `ingest_commit` before-and-after full-row check, refusing with HH409 (a DEV migration under the established safeguards)
-- the planner check for rows the `mirror_settle_to_cash` trigger would change
+**Batch 2b: adoption safeguards (approved 2026-12-16; ACCEPTED AND COMPLETE 2026-12-16, on DEV only).**
 
+*Database check* (migration `20261220090000_ingest_commit_adoption_full_row_check.sql`, DEV only):
+- Under the owner lock and the targets' row locks, `ingest_commit` captures every column of each adoption target except `source_key`, applies the update, then requires:
+  - each target to be identical in every other column (so a column added later is covered automatically)
+  - `source_key` to be the adopted key
+  - every adoption to be applied exactly once
+- Otherwise it raises `HH409` ("adoption_changed_row"). The whole call rolls back: no key, no inserted row, no run update. The native path records the run as failed with that code, as for the other stale-plan refusals; `commit.ts` needed no change.
+- Signature, other checks, locks, return value and grants are unchanged.
+
+*Planner check* (`src/lib/ingest/plan.ts`):
+- `mirrorTriggerWouldChange` mirrors the `mirror_settle_to_cash` trigger: a BUY/SELL with an empty cash value and a settlement value, or an empty cash currency and a settlement currency.
+- An exact match on such a row goes to review (`adoption_would_change`): it is neither adopted nor imported as a second copy. The plan is held, and the row is shown once, against the report row.
+- Historical rows are never repaired or altered. DEV has no such row today; the check is for PROD and future data.
+
+*Historical order:* adoption still writes only `source_key`. The database check now proves that `date`, `created_at` and every other column are unchanged, so replay order cannot change.
+
+*Safeguards followed:*
+- verified DEV backup (restored into a scratch database: all tables and the function identical)
+- the new checks run first against the old function: they failed, proving the gap
+- rolled-back trial: applied, checks passed, rolled back; function, grants, data and accounting identical to before
+- applied; data and accounting identical to before after every check
+- evidence, the rollback script and the previous function are in the evidence store (`migrations/batch2b/`). Not on PROD.
+
+*Checks:*
+- `tests/db/broker-ingestion-adoption.check.sql`, 17 checks, rolled back:
+  - trigger-affected BUY/SELL adoptions refused, all or nothing
+  - changes to other columns (notes, `created_at`) by any update trigger refused
+  - duplicate adoptions refused
+  - normal adoption still changes `source_key` only
+  - no DEV row in the trigger-affected state
+- All earlier ingestion database checks pass: foundation, import-name, concurrency, runs and CSV.
+- Standard tests: 1,168 passed: the 1,158 from batch 2a, every one still present with the same name and result, plus 10 new planner tests.
+
+**Production prerequisite added:** the migration `20261220090000`, fourth in the production prerequisites list, applied after the three earlier ones and verified, needs its own approval like them.
+
+**Next step after acceptance: batch 2c** (server preview and confirm for the native IBKR import). Not started; needs its own approval. Open decisions for it are recorded above: the three pre-C15 transfers, the FX reconciliation control.

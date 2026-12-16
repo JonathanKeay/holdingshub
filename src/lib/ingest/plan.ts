@@ -122,7 +122,8 @@ export type ReasonCode =
   | 'after_complete_through' | 'fxm_not_final'
   // review (never guessed)
   | 'fxm_total_changed' | 'ambiguous_match' | 'near_match' | 'near_duplicate'
-  | 'pre_baseline_unmatched' | 'ordering_uncertain' | 'before_recorded_transfer';
+  | 'pre_baseline_unmatched' | 'ordering_uncertain' | 'before_recorded_transfer'
+  | 'adoption_would_change';
 
 export type RowPlan = {
   index: number;
@@ -185,6 +186,20 @@ const PLAN_FORMAT_VERSION = 1;
 // ---------------------------------------------------------------- small pure helpers
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/**
+ * Whether the existing mirror_settle_to_cash trigger would change this stored
+ * row when it is updated (as adoption does): for a BUY/SELL it fills an empty
+ * cash_value from settle_value, and an empty cash_ccy from settle_ccy. Kept in
+ * step with trg_transactions_mirror_settle_to_cash; ingest_commit refuses any
+ * such change anyway (batch 2b), so this only lets the preview show it first.
+ */
+export function mirrorTriggerWouldChange(t: Pick<FinancialRow,
+  'type' | 'cash_value' | 'settle_value' | 'cash_ccy' | 'settle_ccy'>): boolean {
+  const empty = (v: unknown) => v === null || v === undefined;
+  if (!['BUY', 'SELL'].includes(String(t.type ?? '').toUpperCase())) return false;
+  return (empty(t.cash_value) && !empty(t.settle_value)) || (empty(t.cash_ccy) && !empty(t.settle_ccy));
+}
 
 export function isIsoDate(s: unknown): s is string {
   if (typeof s !== 'string' || !DATE_RE.test(s)) return false;
@@ -532,6 +547,14 @@ export function planIngest(input: PlanInput): IngestPlan {
       }
       rs.forEach((w, i) => {
         const t = es[i];
+        if (mirrorTriggerWouldChange(t)) {
+          // Adoption must change source_key only (batch 2b). This stored row
+          // would also be changed by the mirror trigger, so it is never adopted
+          // automatically, and it is not repaired here either.
+          decide(w, 'review', 'adoption_would_change',
+            `${label(w)}: the matching existing transaction (${t.date}) has an empty cash value or cash currency that the database would fill in from its settlement values if it were adopted; it is not adopted automatically.`, t.id);
+          return;
+        }
         if (adoptedIds.has(t.id)) throw new Error(`planIngest: transaction ${t.id} adopted twice`);
         adoptedIds.add(t.id);
         decide(w, 'adopt', null, null, t.id);
@@ -652,8 +675,8 @@ export function planIngest(input: PlanInput): IngestPlan {
     if (!reportKeys.has(w.row.portfolio_id)) reportKeys.set(w.row.portfolio_id, new Set());
     reportKeys.get(w.row.portfolio_id)!.add(w.key);
   }
-  // An existing row already shown as the near match of a report row is not listed twice.
-  const reviewedVia = new Set(work.filter((w) => w.txId && w.reason === 'near_match').map((w) => w.txId!));
+  // An existing row already shown against a report row (near match, or an adoption the trigger would change) is not listed twice.
+  const reviewedVia = new Set(work.filter((w) => w.txId && (w.reason === 'near_match' || w.reason === 'adoption_would_change')).map((w) => w.txId!));
   const existingReview: ExistingReviewItem[] = [];
   if (coverageOk) {
     for (const ctx of contexts.values()) {

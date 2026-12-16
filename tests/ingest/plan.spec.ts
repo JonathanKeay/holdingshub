@@ -5,7 +5,7 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import {
-  planIngest, canonicalNumber, nextBusinessDay, EXISTING_ACK_PREFIX,
+  planIngest, canonicalNumber, nextBusinessDay, EXISTING_ACK_PREFIX, mirrorTriggerWouldChange,
   type PlanInput, type ReportRow, type NumLike, type ExistingTransaction, type PortfolioContext, type IngestPlan,
 } from '@/lib/ingest/plan';
 
@@ -298,6 +298,49 @@ describe('historical matching and baseline', () => {
     expect(plan.counts.adopt).toBe(2);
     expect(new Set(plan.adoptions.map((x) => x.transaction_id))).toEqual(new Set([e1.id, e2.id]));
     expect(new Set(plan.adoptions.map((x) => x.source_key)).size).toBe(2);
+  });
+
+  // Batch 2b: adoption writes source_key only. The mirror_settle_to_cash
+  // trigger would also fill an empty cash value/currency of a BUY/SELL from its
+  // settlement values, so such an exact match is held for review, not adopted.
+  it.each([
+    ['BUY with empty cash value and a settlement value', { type: 'BUY', cash_value: null }],
+    ['SELL with empty cash value and a settlement value', { type: 'SELL', cash_value: null }],
+    ['BUY with empty cash value and currency, only a settlement currency', { type: 'BUY', cash_value: null, cash_ccy: null, settle_value: null }],
+    ['SELL with empty cash value and currency and full settlement values', { type: 'SELL', cash_value: null, cash_ccy: null }],
+  ] as [string, Partial<ReportRow>][])('an exact match the mirror trigger would change is held for review: %s', (_l, over) => {
+    const r = rr({ key: 'T:1', date: '2026-03-03', ...over });
+    const old = tx({}, r);
+    const plan = planIngest(input([r], {}, { existing: [old] }));
+    expect(plan.adoptions).toEqual([]);
+    expect(plan.rows[0]).toMatchObject({ outcome: 'review', reason: 'adoption_would_change', transactionId: old.id });
+    expect(plan.rows[0].detail).toMatch(/not adopted automatically/);
+    expect(plan.existingReview).toEqual([]); // shown once, against the report row
+    expect(plan.status).toBe('held');
+    expect(plan.newRows).toEqual([]); // never imported as a second copy either
+  });
+
+  it.each([
+    ['BUY with cash value and currency present', { type: 'BUY' }],
+    ['BUY with empty cash value and no settlement value', { type: 'BUY', cash_value: null, settle_value: null }],
+    ['BUY with empty cash and settlement sides', { type: 'BUY', cash_value: null, cash_ccy: null, settle_value: null, settle_ccy: null }],
+    ['TIN with empty cash value (the trigger covers BUY/SELL only)', { type: 'TIN', cash_value: null }],
+    ['DIV with empty cash side and a settlement side', { type: 'DIV', cash_value: null, cash_ccy: null }],
+  ] as [string, Partial<ReportRow>][])('an exact match the trigger would not change is still adopted: %s', (_l, over) => {
+    const r = rr({ key: 'T:1', date: '2026-03-03', ...over });
+    const plan = planIngest(input([r], {}, { existing: [tx({}, r)] }));
+    expect(outcomes(plan)).toEqual([['adopt', null]]);
+  });
+
+  it('mirrorTriggerWouldChange follows the trigger: BUY/SELL only, empty cash side with a settlement side', () => {
+    const base = { type: 'BUY', cash_value: 1, settle_value: 1, cash_ccy: 'GBP', settle_ccy: 'GBP' };
+    expect(mirrorTriggerWouldChange(base)).toBe(false);
+    expect(mirrorTriggerWouldChange({ ...base, cash_value: null })).toBe(true);
+    expect(mirrorTriggerWouldChange({ ...base, cash_value: 0 })).toBe(false); // zero is a value, not empty
+    expect(mirrorTriggerWouldChange({ ...base, cash_ccy: null })).toBe(true);
+    expect(mirrorTriggerWouldChange({ ...base, cash_value: null, settle_value: null })).toBe(false);
+    expect(mirrorTriggerWouldChange({ ...base, type: 'Sell', cash_ccy: null })).toBe(true);
+    expect(mirrorTriggerWouldChange({ ...base, type: 'TOT', cash_value: null })).toBe(false);
   });
 
   it('a near match (same day, different amount) goes to review, never guessed', () => {
