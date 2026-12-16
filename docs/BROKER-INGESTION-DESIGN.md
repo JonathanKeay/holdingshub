@@ -199,7 +199,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    3. Shared pipeline rules (§2, §3, §5–§7), in two parts:
       - 3a, planning rules: **accepted** 2026-12-16 (`src/lib/ingest/plan.ts`).
       - 3b, commit and run handling: **accepted** 2026-12-16, with one amendment (a deleted transfer row holds the run). Applied on DEV only (`src/lib/ingest/commit.ts`, migration `20261218090000`).
-   4. Report storage.
+   4. Report storage: **accepted** 2026-12-16 (`src/lib/ingest/reportStore.ts`).
    5. CSV warnings and tick.
    6. ACCOUNTING.md amendment.
 2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV).
@@ -272,6 +272,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | Database migration | First version trialled on DEV and rolled back. Amended version (per-owner lock, `created_at` required, adoption targets row-locked) approved, applied to DEV only and accepted 2026-12-16 (`de1f71c`). Not on PROD |
 | Batch 1 (shared import function) | Accepted 2026-12-16 (`ce9a280`) |
 | Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b approved 2026-12-16 as proposed, including a small DEV-only migration amendment, with three additional safeguards (§15). 3b accepted 2026-12-16 subject to one amendment, made: a transfer row deleted before its record is created holds the run for review. The additional database safeguards, fixture changes and repeated-confirm behaviour are approved. 3b fully accepted 2026-12-16 (`3e7f2de`) |
+| Batch 4 (protected report storage) | Approved and accepted 2026-12-16, subject to confirming that an interrupted save cannot leave a partial report under its permanent name: confirmed by targeted tests, no code change needed. DEV storage-folder creation deferred until the native importer needs it |
 | Resolution of held runs | Recorded 2026-12-16 as an Essential requirement before unattended production operation (§13). Not implemented; needs its own approved batch |
 
 ## 15. Implementation record and outstanding requirements
@@ -454,3 +455,21 @@ Verification on DEV (2026-12-16):
 - **Standard test set.** 979 pass (941 before, plus 38). The CSV path and its equivalence snapshots are unchanged. The type check passes, and the scratch-copy build passes with only the existing warnings.
 - **DEV before and after.** Data fingerprints and accounting results are identical before the migration and after all tests. No synthetic users, portfolios or assets remain.
 
+**Phase 1, batch 4: protected report storage (2026-12-16), on DEV, accepted.**
+- **What it is.** A server-only module, `src/lib/ingest/reportStore.ts`. It is a library: no route, page, adapter or scheduler calls it yet. No database change; `commit.ts` and the CSV path are unchanged. It reuses the proven retrieval tools' pattern (owner-only folder, exclusive create, read-only 0400 file) and the existing `import_runs.report_path` and `report_sha256` columns.
+  - `storeReport` saves a report once, named by its SHA-256. Storing the same report again writes nothing and re-verifies the stored copy.
+  - `readStoredReport` returns a stored report for (re)processing only if its bytes still hash to the recorded SHA-256, and only if the recorded path is that report's own location.
+- **Safeguards:**
+  - The store folder must be set explicitly (`HOLDINGSHUB_REPORT_STORE`, an absolute path). It must already exist and be a real folder (not a link) owned by the server's user, with no access for anyone else. It is never created by the code.
+  - Write once. The report goes to a private temporary file, is flushed to disk and made read-only, then hard-linked into place. Linking never replaces an existing file. Concurrent stores of the same report give one file.
+  - Every write is read back and checked before success is reported.
+  - An interrupted save never leaves a partial report under its permanent name: that name appears only once the complete, read-only file is linked into place. A failed save removes its temporary file. A process killed mid-save can leave only a `.tmp-…` file, which never blocks or affects a retry.
+  - A stored entry is accepted only as a plain, owner-only, read-only file whose bytes match its name. Anything else is refused and left as found, never repaired or replaced.
+  - File names come only from the SHA-256, so no caller-supplied name or path reaches the filesystem. The original file name belongs in `import_runs.report_filename`.
+  - Empty reports, and reports over 50 MiB, are refused.
+- **Not included:** calling it from confirm or from an import route, choosing and creating the DEV store folder, and the PROD folder and its backup verification (§8, before production deployment).
+
+Verification on DEV (2026-12-16):
+- **Unit tests.** 24 tests in `tests/ingest/reportStore.spec.ts`, using synthetic bytes in a fresh temporary folder. Fourteen of fifteen deliberately broken versions of the safeguards were each caught. The fifteenth removed only the file-link check, which the mode check and the no-follow open also cover; removing all three together was caught. Three tests added at acceptance cover interrupted saves (a failure before linking, a failure part-way through writing, and a temporary file left by a killed process), each followed by a successful retry. A version writing straight to the permanent name was caught.
+- **Standard test set.** 1003 pass (979 before, plus 24). The type check passes, and the scratch-copy build passes.
+- No database, DEV data or evidence-store change.
