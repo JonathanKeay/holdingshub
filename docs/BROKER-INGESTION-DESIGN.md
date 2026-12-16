@@ -197,7 +197,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    1. Move the import route's core into a shared function with no behaviour change. **Done** (`ce9a280`).
    2. Database migration (after approval). **Done on DEV** (`de1f71c`).
    3. Shared pipeline rules (§2, §3, §5–§7), in two parts:
-      - 3a, planning rules: **implemented, awaiting acceptance** (`src/lib/ingest/plan.ts`).
+      - 3a, planning rules: **accepted** 2026-12-16 (`src/lib/ingest/plan.ts`).
       - 3b, commit and run handling: not started.
    4. Report storage.
    5. CSV warnings and tick.
@@ -269,6 +269,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | eToro | Development deferred |
 | Database migration | First version trialled on DEV and rolled back. Amended version (per-owner lock, `created_at` required, adoption targets row-locked) approved, applied to DEV only and accepted 2026-12-16 (`de1f71c`). Not on PROD |
 | Batch 1 (shared import function) | Accepted 2026-12-16 (`ce9a280`) |
+| Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b not approved |
 
 ## 15. Implementation record and outstanding requirements
 
@@ -311,7 +312,32 @@ Verification on DEV:
 
 Known limit: a single statement that inserts rows for two different owners could still take two owner locks. No application path does this; the commit function and the CSV import are each scoped to one owner.
 
-**Phase 1, batch 3a: planning rules (2026-12-16), awaiting acceptance.** `src/lib/ingest/plan.ts` is a broker-neutral planner. It contains calculations only:
+**Phase 1, batch 3a: approved scope (2026-12-16).** This is recorded here so that it does not depend on session history.
+- **What it is.** A new broker-neutral module, `src/lib/ingest/plan.ts`, made only of calculation functions. It never writes to the database.
+- **Input.** Report rows as the future adapters will produce them (the standard columns plus a source key and broker timestamp), the portfolio's existing transactions, its baseline, the report's covered period, and acknowledgements.
+- **Output.** Every report row gets exactly one outcome: already imported, adopt, new, deferred, held for review (with a reason), acknowledged, or rejected. The plan also lists hard stops and has a fingerprint.
+- **Out of scope:**
+  - adapters, the import page and the CSV import path
+  - database writes, migrations and the accounting engine
+  - anything specific to one broker
+  - all of 3b: calling `ingest_commit`, the import-run record, the "transfers pending" status and its resume, and marking runs left in progress as failed
+- **Acceptance tests** (synthetic data only):
+  - **Duplicates.** Twins stay distinct. The same ID twice in one report stops the run. An existing key with different values is a conflict. An ID already stored under another portfolio is stopped. A near-duplicate is held for review.
+  - **Baseline comparison.** An exact single match is adopted. An ambiguous or near match goes to review. New rows after the baseline are imported. Report-only rows on or before the baseline go to review, and so do HoldingsHub-only rows within the period. Acknowledged rows are honoured. Every input row gets exactly one outcome.
+  - **Coverage.** Rows after the complete-through date are deferred. Rows outside the stated period fail the run. A day's FX gain/loss total imports only after one more business day is covered. A changed FX total is held. A gap since the last complete-through date holds the run.
+  - **Ordering.** Cash-only rows are appended. A same-day holdings row that would replay in the wrong order is held. A row on or before a recorded transfer is held.
+  - **Idempotence.** The same report twice gives 0 new rows. Overlapping reports give no duplicates.
+  - **Unchanged.** The standard test set, the CSV snapshots and the accounting results. No database changes.
+- **Additional safeguards set at approval:**
+  - Historical matching is one-to-one: two source rows never adopt the same existing transaction.
+  - An exact historical match includes all financially relevant fields, not just date and amount.
+  - Where timestamp or ordering evidence is insufficient, potentially order-sensitive transactions are held, not guessed.
+  - The plan fingerprint is deterministic and detects relevant changes between preview and confirm.
+- **Conditions of acceptance (2026-12-16):**
+  - Source-key comparisons and cross-account checks are broker-qualified, so unrelated identifiers from different brokers cannot conflict.
+  - Near-match detection does not hold legitimate transactions with distinct, trustworthy broker IDs merely because they share an asset, type and date.
+
+**Phase 1, batch 3a: implementation (2026-12-16), accepted.** `src/lib/ingest/plan.ts` is a broker-neutral planner. It contains calculations only:
 - no database, network, clock or randomness
 - it never changes its inputs
 
@@ -320,9 +346,12 @@ It gives every report row exactly one outcome: already imported, adopt, new, def
 Decisions made while implementing it, for review:
 - **Exact match.** A match needs all 13 financially relevant stored columns to be equal: portfolio, asset, type, date, quantity, price, fee, cash value and currency, settle value and currency, FX rate, and split factor. Numbers are compared by value, so 1.5 equals "1.50". Notes are not compared. This is stricter than `ingest_commit`'s re-check, which uses 8 columns.
 - **One-to-one adoption.** For each identical set of values, report rows and existing unkeyed rows are paired only when their counts are equal. Otherwise every row involved goes to review. No transaction can be adopted twice.
-- **Stored key format.** ID keys are stored as `id:<adapter key>`. Content keys are stored as `ct:<adapter key>#<n>`. The planner assigns the occurrence number `n`, ordering identical twins by their full content, so report order cannot change the numbering.
+- **Stored key format** (broker-qualified at acceptance). The planner builds every key itself from the run's broker (`IBKR`, `T212` or `ETORO`): ID keys as `id:<broker>:<adapter key>`, content keys as `ct:<broker>:<adapter key>#<n>`. The same identifier from two brokers therefore cannot collide in the same-portfolio check or the cross-account check. A run without a recognised broker is a hard stop. The planner assigns the occurrence number `n`, ordering identical twins by their full content, so report order cannot change the numbering.
 - **Acknowledging a HoldingsHub-only row** uses the key `existing:<transaction id>`.
-- **Near match** (review): the same asset and type, and either the same date, or one day apart with the same amount. The amount is the cash value for cash types, the split factor for SPL, and the quantity otherwise.
+- **Near match** (review): an unkeyed, unadopted existing row with the same asset and type, and either the same date, or one day apart with the same amount. The amount is the cash value for cash types, the split factor for SPL, and the quantity otherwise.
+  - Distinct broker IDs are never held against each other: the near-duplicate guard against already-imported rows applies to content-keyed rows only.
+  - An existing row acknowledged as HoldingsHub-only (handled manually) is excluded, so it cannot keep holding later broker rows (added at acceptance).
+  - An unacknowledged unkeyed row may be a CSV copy of the same trade, so it still holds the row.
 - **Ordering evidence.** An existing row's broker time is known only when this report contains it, as an already-imported or adopted row. A holdings row is held for review when its day involves a SELL, TOT or SPL for that asset and any of these is true:
   - it has no broker time
   - an existing same-day row has no broker time, or comes at the same time or later
@@ -333,9 +362,9 @@ Decisions made while implementing it, for review:
 - **Fingerprint.** SHA-256 of what the plan decides: each row's key, outcome, reason, financial values and notes, adoption targets and their expected values, insertion order, review items, holds, hard stops, covered period, baselines and import positions. It does not depend on the order of the input rows.
 - **Not included:** "import anyway" for pre-baseline rows. It belongs with the import-page work (§9).
 
-Verification: 76 planner tests (`tests/ingest/plan.spec.ts`) cover:
+Verification: 87 planner tests (`tests/ingest/plan.spec.ts`; 76 at first submission, plus 11 added for the acceptance conditions) cover:
 - every 3a acceptance test
 - the extra safeguards (one-to-one matching, all-field matching, holding a row when ordering evidence is missing, deterministic fingerprint)
 - the planner never changing its input
 
-Deliberately broken versions of the safeguards were each caught by a test. The standard test set passes 930 (854 before, plus 76), with the CSV equivalence snapshots unchanged. The type check passes.
+Deliberately broken versions of the safeguards were each caught by a test. The standard test set passes 941 (854 before, plus 87), with the CSV equivalence snapshots unchanged. The type check passes.

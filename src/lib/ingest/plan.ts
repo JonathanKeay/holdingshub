@@ -60,7 +60,11 @@ export type FinancialRow = {
 export type ReportRow = FinancialRow & {
   /** 'id': broker-supplied identifier. 'content': built from fields that do not change between reports. */
   keyKind: 'id' | 'content';
-  /** The adapter's key, broker-prefixed. Content keys carry NO occurrence number: the planner adds it. */
+  /**
+   * The adapter's key, unqualified: the planner adds the kind and the broker
+   * (`id:<broker>:<key>`, `ct:<broker>:<key>#<n>`), so keys of different
+   * brokers can never collide. Content keys carry NO occurrence number.
+   */
   key: string;
   /** Broker timestamp with time of day (ISO 8601). Null when the report has none. */
   brokerTime?: string | null;
@@ -93,11 +97,17 @@ export type PortfolioContext = {
 
 export type Coverage = { from: string; to: string; completeThrough: string };
 
+/** Same values as import_runs.broker. */
+export const BROKERS = ['IBKR', 'T212', 'ETORO'] as const;
+export type Broker = (typeof BROKERS)[number];
+
 export type PlanInput = {
+  /** The broker whose report this is. Every stored key is qualified with it. */
+  broker: Broker;
   coverage: Coverage;
   portfolios: PortfolioContext[];
   rows: ReportRow[];
-  /** Keys the same owner already holds in portfolios outside this run (cross-account guard). */
+  /** Stored keys the same owner holds in portfolios outside this run (cross-account guard). Stored keys are broker-qualified. */
   keysInOtherPortfolios?: { portfolio_id: string; source_key: string }[];
 };
 
@@ -106,7 +116,7 @@ export type Outcome =
 
 export type ReasonCode =
   // rejected (blocks the plan)
-  | 'invalid_coverage' | 'invalid_row' | 'unknown_portfolio' | 'missing_baseline' | 'outside_period'
+  | 'invalid_coverage' | 'invalid_broker' | 'invalid_row' | 'unknown_portfolio' | 'missing_baseline' | 'outside_period'
   | 'duplicate_id_in_report' | 'id_in_other_portfolio' | 'conflicting_record'
   // deferred (returns in a later report)
   | 'after_complete_through' | 'fxm_not_final'
@@ -358,6 +368,11 @@ export function planIngest(input: PlanInput): IngestPlan {
       detail: 'The covered period is missing or inconsistent (from <= complete-through <= to).' });
   }
 
+  const brokerOk = (BROKERS as readonly string[]).includes(input.broker);
+  if (!brokerOk) {
+    hardStops.push({ code: 'invalid_broker', portfolio_id: null, detail: 'The report has no recognised broker.' });
+  }
+
   const contexts = new Map<string, PortfolioContext>();
   for (const p of input.portfolios) {
     if (contexts.has(p.portfolioId)) {
@@ -386,6 +401,7 @@ export function planIngest(input: PlanInput): IngestPlan {
   for (const w of work) {
     const ctx = contexts.get(w.row.portfolio_id);
     if (!coverageOk) { decide(w, 'rejected', 'invalid_coverage', 'The covered period is invalid.'); continue; }
+    if (!brokerOk) { decide(w, 'rejected', 'invalid_broker', 'The report has no recognised broker.'); continue; }
     const bad = invalidRowDetail(w.row);
     if (bad) { decide(w, 'rejected', 'invalid_row', `${label(w)}: ${bad}.`); continue; }
     if (!ctx) { decide(w, 'rejected', 'unknown_portfolio', `${label(w)}: portfolio is not part of this run.`); continue; }
@@ -400,8 +416,8 @@ export function planIngest(input: PlanInput): IngestPlan {
   // the numbering does not depend on the order the report lists them in.
   const contentGroups = new Map<string, Work[]>();
   for (const w of work) {
-    if (w.reason === 'invalid_row' || w.reason === 'invalid_coverage') continue;
-    if (w.row.keyKind === 'id') { w.key = `id:${w.row.key}`; continue; }
+    if (w.reason === 'invalid_row' || w.reason === 'invalid_coverage' || w.reason === 'invalid_broker') continue;
+    if (w.row.keyKind === 'id') { w.key = `id:${input.broker}:${w.row.key}`; continue; }
     const g = `${w.row.portfolio_id}\u0000${w.row.key}`;
     if (!contentGroups.has(g)) contentGroups.set(g, []);
     contentGroups.get(g)!.push(w);
@@ -412,7 +428,7 @@ export function planIngest(input: PlanInput): IngestPlan {
       cmpStr(a.row.notes ?? '', b.row.notes ?? '') ||
       (a.time ?? Infinity) - (b.time ?? Infinity) ||
       a.index - b.index);
-    group.forEach((w, i) => { w.key = `ct:${w.row.key}#${i + 1}`; });
+    group.forEach((w, i) => { w.key = `ct:${input.broker}:${w.row.key}#${i + 1}`; });
   }
 
   // ---- hard stops: the same ID twice in one report (any portfolio)
@@ -537,6 +553,9 @@ export function planIngest(input: PlanInput): IngestPlan {
     const ctx = contexts.get(w.row.portfolio_id)!;
     const near = ctx.existing.find((t) => {
       if (t.source_key || adoptedIds.has(t.id)) return false;
+      // Already acknowledged as handled manually (not a broker row): it must
+      // not hold later broker rows that merely share its asset, type and date.
+      if (ctx.acknowledgedKeys.includes(EXISTING_ACK_PREFIX + t.id)) return false;
       if (t.asset_id !== w.row.asset_id || t.type !== w.row.type) return false;
       const dd = Math.abs(dayDiff(t.date, w.row.date));
       return dd === 0 || (dd === 1 && amountOf(t) === amountOf(w.row));
@@ -744,6 +763,7 @@ function fingerprintOf(
     .sort((a, b) => cmpStr(stableStringify(a), stableStringify(b)));
   const doc = {
     v: PLAN_FORMAT_VERSION,
+    broker: input.broker ?? null,
     status,
     coverage: input.coverage ?? null,
     portfolios: [...input.portfolios]

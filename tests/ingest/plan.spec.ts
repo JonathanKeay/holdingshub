@@ -64,6 +64,7 @@ function ctx(over: Partial<PortfolioContext> = {}): PortfolioContext {
 
 function input(rows: ReportRow[], over: Partial<PlanInput> = {}, c: Partial<PortfolioContext> = {}): PlanInput {
   return {
+    broker: 'IBKR',
     coverage: { from: '2026-03-01', to: '2026-03-31', completeThrough: '2026-03-31' },
     portfolios: [ctx(c)],
     rows,
@@ -106,7 +107,7 @@ describe('duplicates', () => {
     const plan = planIngest(input([a, b]));
     expect(plan.status).toBe('ready');
     expect(plan.counts.new).toBe(2);
-    expect(plan.newRows.map((r) => r.source_key).sort()).toEqual(['ct:T:DIV|2026-03-10|X#1', 'ct:T:DIV|2026-03-10|X#2']);
+    expect(plan.newRows.map((r) => r.source_key).sort()).toEqual(['ct:IBKR:T:DIV|2026-03-10|X#1', 'ct:IBKR:T:DIV|2026-03-10|X#2']);
   });
 
   it('the same ID twice in one report blocks the run', () => {
@@ -123,27 +124,27 @@ describe('duplicates', () => {
 
   it('an existing key with different stored values is a conflicting record (hard stop)', () => {
     const r = rr({ key: 'T:1' });
-    const stored = tx({ source_key: 'id:T:1', quantity: 11 }, r);
+    const stored = tx({ source_key: 'id:IBKR:T:1', quantity: 11 }, r);
     const plan = planIngest(input([r], {}, { existing: [stored] }));
     expect(plan.status).toBe('blocked');
     expect(outcomes(plan)).toEqual([['rejected', 'conflicting_record']]);
   });
 
   it('an ID already stored under another portfolio is stopped (cross-account)', () => {
-    const plan = planIngest(input([rr({ key: 'T:1' })], { keysInOtherPortfolios: [{ portfolio_id: P2, source_key: 'id:T:1' }] }));
+    const plan = planIngest(input([rr({ key: 'T:1' })], { keysInOtherPortfolios: [{ portfolio_id: P2, source_key: 'id:IBKR:T:1' }] }));
     expect(plan.status).toBe('blocked');
     expect(outcomes(plan)).toEqual([['rejected', 'id_in_other_portfolio']]);
   });
 
   it('an ID stored under another portfolio in the same run is stopped too', () => {
     const r = rr({ key: 'T:1' });
-    const plan = planIngest(input([r], { portfolios: [ctx(), ctx({ portfolioId: P2, existing: [tx({ portfolio_id: P2, source_key: 'id:T:1' }, r)] })] }));
+    const plan = planIngest(input([r], { portfolios: [ctx(), ctx({ portfolioId: P2, existing: [tx({ portfolio_id: P2, source_key: 'id:IBKR:T:1' }, r)] })] }));
     expect(outcomes(plan)).toEqual([['rejected', 'id_in_other_portfolio']]);
   });
 
   it('a content-keyed near-duplicate (different key, same date/type/asset/amount) is held for review', () => {
     const r = rr({ key: 'T:DIV|new', keyKind: 'content', type: 'DIV' });
-    const other = tx({ source_key: 'ct:T:DIV|old#1', notes: 'x' }, rr({ key: 'z', type: 'DIV' }));
+    const other = tx({ source_key: 'ct:IBKR:T:DIV|old#1', notes: 'x' }, rr({ key: 'z', type: 'DIV' }));
     const plan = planIngest(input([r, rr({ key: 'T:DIV|old', keyKind: 'content', type: 'DIV' })], {}, { existing: [other] }));
     expect(plan.rows[0]).toMatchObject({ outcome: 'review', reason: 'near_duplicate' });
     expect(plan.rows[1]).toMatchObject({ outcome: 'already_imported' });
@@ -152,9 +153,86 @@ describe('duplicates', () => {
 
   it('an existing key with identical values is already imported', () => {
     const r = rr({ key: 'T:1' });
-    const plan = planIngest(input([r], {}, { existing: [tx({ source_key: 'id:T:1' }, r)] }));
+    const plan = planIngest(input([r], {}, { existing: [tx({ source_key: 'id:IBKR:T:1' }, r)] }));
     expect(outcomes(plan)).toEqual([['already_imported', null]]);
     expect(plan.status).toBe('ready');
+  });
+});
+
+// ------------------------------------------------------------ broker qualification (acceptance point 1)
+describe('broker-qualified keys', () => {
+  it('every stored key carries its kind and broker', () => {
+    const plan = planIngest(input([rr({ key: '123' }), rr({ key: 'DIV|x', keyKind: 'content', type: 'DIV' })]));
+    expect(plan.newRows.map((r) => r.source_key).sort()).toEqual(['ct:IBKR:DIV|x#1', 'id:IBKR:123']);
+  });
+
+  it('the same identifier from another broker in another portfolio is not a cross-account conflict', () => {
+    const plan = planIngest(input([rr({ key: '123' })],
+      { keysInOtherPortfolios: [{ portfolio_id: P2, source_key: 'id:T212:123' }] }));
+    expect(outcomes(plan)).toEqual([['new', null]]);
+    expect(plan.status).toBe('ready');
+  });
+
+  it('the same identifier from the same broker in another portfolio is still stopped', () => {
+    const plan = planIngest(input([rr({ key: '123' })],
+      { keysInOtherPortfolios: [{ portfolio_id: P2, source_key: 'id:IBKR:123' }] }));
+    expect(outcomes(plan)).toEqual([['rejected', 'id_in_other_portfolio']]);
+  });
+
+  it("another broker's stored key with the same identifier is not mistaken for this row", () => {
+    const r = rr({ key: '123' });
+    const foreign = tx({ source_key: 'id:T212:123', quantity: 99 }, r); // would be a conflict if keys were unqualified
+    const plan = planIngest(input([r], {}, { existing: [foreign] }));
+    expect(plan.rows[0].outcome).not.toBe('rejected');
+    expect(plan.rows[0].outcome).not.toBe('already_imported');
+  });
+
+  it('a report without a recognised broker is blocked', () => {
+    const plan = planIngest(input([rr({ key: '123' })], { broker: 'XYZ' as never }));
+    expect(plan.status).toBe('blocked');
+    expect(plan.hardStops.map((h) => h.code)).toEqual(['invalid_broker']);
+    expect(outcomes(plan)).toEqual([['rejected', 'invalid_broker']]);
+  });
+
+  it('the fingerprint depends on the broker', () => {
+    const a = planIngest(input([rr({ key: '123' })]));
+    const b = planIngest(input([rr({ key: '123' })], { broker: 'T212' }));
+    expect(b.fingerprint).not.toBe(a.fingerprint);
+  });
+});
+
+// ------------------------------------------------------------ distinct broker IDs (acceptance point 2)
+describe('distinct trustworthy IDs are not held as near matches', () => {
+  it('two new rows with different IDs, same asset, type, date and amount are both imported', () => {
+    const plan = planIngest(input([rr({ key: '1' }), rr({ key: '2' })]));
+    expect(outcomes(plan)).toEqual([['new', null], ['new', null]]);
+  });
+
+  it('a new ID row is not held by an imported row with a different ID on the same asset, type, date and amount', () => {
+    const plan = planIngest(input([rr({ key: '2' })], {}, { existing: [tx({ source_key: 'id:IBKR:1' })] }));
+    expect(outcomes(plan)).toEqual([['new', null]]);
+  });
+
+  it('after one ID adopts its exact CSV copy, a second distinct ID on the same day is imported', () => {
+    const a = rr({ key: '1' });
+    const b = rr({ key: '2', brokerTime: '2026-03-10T11:00:00Z', quantity: 4, settle_value: 20, cash_value: 20 });
+    const plan = planIngest(input([a, b], {}, { existing: [tx({}, a)] }));
+    expect(outcomes(plan)).toEqual([['adopt', null], ['new', null]]);
+  });
+
+  it('an acknowledged HoldingsHub-only row no longer holds later broker rows on the same asset, type and date', () => {
+    const manual = tx({ quantity: 1, settle_value: 5, cash_value: 5 });
+    const r = rr({ key: '7' });
+    expect(planIngest(input([r], {}, { existing: [manual] })).rows[0]).toMatchObject({ outcome: 'review', reason: 'near_match' });
+    const plan = planIngest(input([r], {}, { existing: [manual], acknowledgedKeys: [EXISTING_ACK_PREFIX + manual.id] }));
+    expect(outcomes(plan)).toEqual([['new', null]]);
+    expect(plan.status).toBe('ready');
+  });
+
+  it('an unacknowledged, unkeyed row that could be a CSV copy of the trade still holds it (never guessed)', () => {
+    const r = rr({ key: '7' });
+    const csvCopy = tx({ fee: 1.5 }, r); // same trade typed with a different fee
+    expect(planIngest(input([r], {}, { existing: [csvCopy] })).rows[0]).toMatchObject({ outcome: 'review', reason: 'near_match' });
   });
 });
 
@@ -166,7 +244,7 @@ describe('historical matching and baseline', () => {
     const plan = planIngest(input([r], {}, { existing: [old] }));
     expect(outcomes(plan)).toEqual([['adopt', null]]);
     expect(plan.adoptions).toEqual([{
-      transaction_id: old.id, source_key: 'id:T:1',
+      transaction_id: old.id, source_key: 'id:IBKR:T:1',
       expected: { portfolio_id: P1, asset_id: ASSET, type: 'BUY', date: '2026-03-03', quantity: 10, price: 5, fee: 0, cash_value: 50 },
     }]);
     expect(plan.status).toBe('ready');
@@ -238,7 +316,7 @@ describe('historical matching and baseline', () => {
   it('a new row after the baseline is imported', () => {
     const plan = planIngest(input([rr({ key: 'T:1', date: '2026-03-10' })]));
     expect(outcomes(plan)).toEqual([['new', null]]);
-    expect(plan.newRows[0]).toMatchObject({ source_key: 'id:T:1', date: '2026-03-10' });
+    expect(plan.newRows[0]).toMatchObject({ source_key: 'id:IBKR:T:1', date: '2026-03-10' });
   });
 
   it('a report-only row on or before the baseline goes to review', () => {
@@ -257,14 +335,14 @@ describe('historical matching and baseline', () => {
   });
 
   it('an imported (keyed) row in the period that the report no longer contains goes to review', () => {
-    const plan = planIngest(input([], {}, { existing: [tx({ source_key: 'id:T:9', date: '2026-03-12' })] }));
+    const plan = planIngest(input([], {}, { existing: [tx({ source_key: 'id:IBKR:T:9', date: '2026-03-12' })] }));
     expect(plan.existingReview.map((e) => e.reason)).toEqual(['missing_from_report']);
   });
 
   it('acknowledged rows are honoured on both sides', () => {
     const r = rr({ key: 'T:1', date: '2026-03-05' });
     const hhOnly = tx({ date: '2026-03-02' });
-    const plan = planIngest(input([r], {}, { existing: [hhOnly], acknowledgedKeys: ['id:T:1', EXISTING_ACK_PREFIX + hhOnly.id] }));
+    const plan = planIngest(input([r], {}, { existing: [hhOnly], acknowledgedKeys: ['id:IBKR:T:1', EXISTING_ACK_PREFIX + hhOnly.id] }));
     expect(outcomes(plan)).toEqual([['acknowledged', null]]);
     expect(plan.existingReview).toEqual([]);
     expect(plan.status).toBe('ready');
@@ -283,8 +361,8 @@ describe('historical matching and baseline', () => {
       rr({ key: 'T:ack', date: '2026-03-04', type: 'DIV' }),        // acknowledged
     ];
     const inp = input(rows, { coverage: { from: '2026-03-01', to: '2026-03-31', completeThrough: '2026-03-30' } }, {
-      existing: [tx({ source_key: 'id:T:old' }, stored), tx({}, rows[1])],
-      acknowledgedKeys: ['id:T:ack'],
+      existing: [tx({ source_key: 'id:IBKR:T:old' }, stored), tx({}, rows[1])],
+      acknowledgedKeys: ['id:IBKR:T:ack'],
     });
     const plan = planIngest(inp);
     expect(plan.rows).toHaveLength(rows.length);
@@ -335,7 +413,7 @@ describe('coverage', () => {
 
   it('a changed FX total is held for review, never adjusted', () => {
     const fxm = rr({ key: 'T:FXM|2026-03-10', keyKind: 'content', type: 'FXM', cash_value: -1.25 });
-    const stored = tx({ source_key: 'ct:T:FXM|2026-03-10#1', cash_value: -1.2 }, fxm);
+    const stored = tx({ source_key: 'ct:IBKR:T:FXM|2026-03-10#1', cash_value: -1.2 }, fxm);
     const plan = planIngest(input([fxm], {}, { existing: [stored] }));
     expect(outcomes(plan)).toEqual([['review', 'fxm_total_changed']]);
     expect(plan.newRows).toEqual([]);
@@ -376,21 +454,21 @@ describe('ordering', () => {
 
   it('a holdings row whose same-day rows are all BUYs is appended', () => {
     const plan = planIngest(input([rr({ key: 'T:b', brokerTime: null, quantity: 1, settle_value: 5, cash_value: 5 })], {},
-      { existing: [tx({ source_key: 'id:T:a' })] }));
+      { existing: [tx({ source_key: 'id:IBKR:T:a' })] }));
     expect(outcomes(plan)).toEqual([['new', null]]);
   });
 
   it('a same-day holdings row that would replay in the wrong order is held', () => {
     const sell = rr({ key: 'T:s', type: 'SELL', brokerTime: '2026-03-10T14:00:00Z', cash_value: 50 });
     const buy = rr({ key: 'T:b', type: 'BUY', brokerTime: '2026-03-10T09:00:00Z', quantity: 2, settle_value: 10, cash_value: 10 });
-    const plan = planIngest(input([sell, buy], {}, { existing: [tx({ source_key: 'id:T:s' }, sell)] }));
+    const plan = planIngest(input([sell, buy], {}, { existing: [tx({ source_key: 'id:IBKR:T:s' }, sell)] }));
     expect(plan.rows[1]).toMatchObject({ outcome: 'review', reason: 'ordering_uncertain' });
   });
 
   it('a same-day holdings row that truly comes after the existing rows is appended', () => {
     const sell = rr({ key: 'T:s', type: 'SELL', brokerTime: '2026-03-10T09:00:00Z' });
     const buy = rr({ key: 'T:b', type: 'BUY', brokerTime: '2026-03-10T14:00:00Z', quantity: 2, settle_value: 10, cash_value: 10 });
-    const plan = planIngest(input([sell, buy], {}, { existing: [tx({ source_key: 'id:T:s' }, sell)] }));
+    const plan = planIngest(input([sell, buy], {}, { existing: [tx({ source_key: 'id:IBKR:T:s' }, sell)] }));
     expect(plan.rows[1]).toMatchObject({ outcome: 'new' });
   });
 
@@ -402,7 +480,7 @@ describe('ordering', () => {
     // the new row itself has no time of day
     const sell = rr({ key: 'T:s', type: 'SELL' });
     const p2 = planIngest(input([sell, rr({ key: 'T:b', brokerTime: '2026-03-10', quantity: 1, settle_value: 5, cash_value: 5 })], {},
-      { existing: [tx({ source_key: 'id:T:s' }, sell)] }));
+      { existing: [tx({ source_key: 'id:IBKR:T:s' }, sell)] }));
     expect(p2.rows[1]).toMatchObject({ outcome: 'review', reason: 'ordering_uncertain' });
     // no existing rows that day: a new SELL with a time and a new BUY without one are both held
     const p4 = planIngest(input([rr({ key: 'T:x', type: 'SELL', brokerTime: '2026-03-10T09:00:00Z' }),
@@ -417,11 +495,11 @@ describe('ordering', () => {
     const late = rr({ key: 'T:2', type: 'SELL', brokerTime: '2026-03-10T15:00:00Z' });
     const early = rr({ key: 'T:1', type: 'BUY', brokerTime: '2026-03-10T08:00:00Z' });
     const plan = planIngest(input([late, early]));
-    expect(plan.newRows.map((r) => r.source_key)).toEqual(['id:T:1', 'id:T:2']);
+    expect(plan.newRows.map((r) => r.source_key)).toEqual(['id:IBKR:T:1', 'id:IBKR:T:2']);
   });
 
   it('a row on or before a recorded transfer out is held', () => {
-    const tot = tx({ type: 'TOT', date: '2026-03-12', hasTransferRecord: true, source_key: 'id:T:tot' });
+    const tot = tx({ type: 'TOT', date: '2026-03-12', hasTransferRecord: true, source_key: 'id:IBKR:T:tot' });
     const plan = planIngest(input([rr({ key: 'T:b', date: '2026-03-12' })], {}, { existing: [tot] }));
     expect(plan.rows[0]).toMatchObject({ outcome: 'review', reason: 'before_recorded_transfer', transactionId: tot.id });
     const after = planIngest(input([rr({ key: 'T:b', date: '2026-03-13' })], {}, { existing: [tot] }));
@@ -489,7 +567,7 @@ describe('plan fingerprint and purity', () => {
       rr({ key: 'T:X', keyKind: 'content', type: 'DIV', notes: 'twin' }),
       rr({ key: 'T:old', date: '2026-03-03', asset_id: ASSET2 }),
     ];
-    const existing = [tx({ source_key: 'id:T:s' }, sell), tx({}, rows[4]), tx({ date: '2026-03-02', type: 'DEP', asset_id: CASH })];
+    const existing = [tx({ source_key: 'id:IBKR:T:s' }, sell), tx({}, rows[4]), tx({ date: '2026-03-02', type: 'DEP', asset_id: CASH })];
     return input(rows, {}, { existing });
   };
 
