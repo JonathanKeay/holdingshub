@@ -170,7 +170,7 @@ export function toPlainDate(v: string | null): string {
 }
 
 /** Every row of a query, page by page (PostgREST returns at most 1000 at a time). */
-async function selectAll<T>(build: () => any): Promise<T[]> {
+export async function selectAll<T>(build: () => any): Promise<T[]> {
   const out: T[] = [];
   for (let from = 0; ; from += PAGE) {
     const { data, error } = await build().order('id').range(from, from + PAGE - 1);

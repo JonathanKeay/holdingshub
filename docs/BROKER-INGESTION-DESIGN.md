@@ -200,7 +200,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
       - 3a, planning rules: **accepted** 2026-12-16 (`src/lib/ingest/plan.ts`).
       - 3b, commit and run handling: **accepted** 2026-12-16, with one amendment (a deleted transfer row holds the run). Applied on DEV only (`src/lib/ingest/commit.ts`, migration `20261218090000`).
    4. Report storage: **accepted** 2026-12-16 (`src/lib/ingest/reportStore.ts`).
-   5. CSV warnings and tick.
+   5. CSV warnings and tick, with CSV confirm through `ingest_commit`: **approved** 2026-12-16 (scope in §15).
    6. ACCOUNTING.md amendment.
 2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV).
 3. **T212 manual import.**
@@ -273,6 +273,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | Batch 1 (shared import function) | Accepted 2026-12-16 (`ce9a280`) |
 | Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b approved 2026-12-16 as proposed, including a small DEV-only migration amendment, with three additional safeguards (§15). 3b accepted 2026-12-16 subject to one amendment, made: a transfer row deleted before its record is created holds the run for review. The additional database safeguards, fixture changes and repeated-confirm behaviour are approved. 3b fully accepted 2026-12-16 (`3e7f2de`) |
 | Batch 4 (protected report storage) | Approved and accepted 2026-12-16, subject to confirming that an interrupted save cannot leave a partial report under its permanent name: confirmed by targeted tests, no code change needed. DEV storage-folder creation deferred until the native importer needs it |
+| Batch 5 (CSV duplicate warnings, acknowledgement, confirm through `ingest_commit`) | Approved 2026-12-16 as proposed, including the optional `ingest_commit` amendment re-checking broker IDs under the owner lock, because future automated ingestion could overlap with manual CSV fallback imports. DEV database checks and the migration amendment approved, subject to a verified backup, a rolled-back trial and the established migration safeguards. Scope and conditions in §15. Also approved 2026-12-16, on DEV only: the four deliberate stale-plan refusals in `ingest_commit` use SQLSTATE `HH409` instead of `40001`, because the API layer retries `40001` automatically (§15). Applied to DEV and accepted 2026-12-16; not on PROD |
 | Resolution of held runs | Recorded 2026-12-16 as an Essential requirement before unattended production operation (§13). Not implemented; needs its own approved batch |
 
 ## 15. Implementation record and outstanding requirements
@@ -473,3 +474,77 @@ Verification on DEV (2026-12-16):
 - **Unit tests.** 24 tests in `tests/ingest/reportStore.spec.ts`, using synthetic bytes in a fresh temporary folder. Fourteen of fifteen deliberately broken versions of the safeguards were each caught. The fifteenth removed only the file-link check, which the mode check and the no-follow open also cover; removing all three together was caught. Three tests added at acceptance cover interrupted saves (a failure before linking, a failure part-way through writing, and a temporary file left by a killed process), each followed by a successful retry. A version writing straight to the permanent name was caught.
 - **Standard test set.** 1003 pass (979 before, plus 24). The type check passes, and the scratch-copy build passes.
 - No database, DEV data or evidence-store change.
+
+**Phase 1, batch 5: approved scope (2026-12-16).** Recorded here so that it does not depend on session history.
+- **What it is.** Duplicate warnings and their acknowledgement in the existing CSV import (§9), and CSV confirm writing through `ingest_commit`. This closes the preview-to-confirm window described above. Which rows import is unchanged: nothing is excluded automatically.
+- **Server (`src/lib/importTransactions.ts`):**
+  - The confirm stage's row-building moves, unchanged, into one function used by both preview and confirm, so preview compares exactly the values confirm would store.
+  - **Preview warnings**, against the owner's own portfolios only:
+    - *Identical row:* an existing row with the same portfolio, asset, type, date, quantity, price, fee and cash value (the 8 columns `ingest_commit` re-checks; notes ignored).
+    - *Broker ID already present:* the same portfolio already holds the same broker ID with the same transaction type. IDs are the workbooks' note tokens `TID-<digits>` (IBKR), `T212 ID <id>`, `EOF<digits>` and `ID:<digits>` (eToro), matched as whole tokens. Empty IDs are ignored. The type is included because an eToro opening and closing trade share one position ID.
+    - *Identical rows within the file:* information only, no acknowledgement needed. Genuine identical transactions import as today.
+    - *After baseline:* the row's portfolio has an `ingest_baseline` and the row is dated after it.
+  - Preview returns the warnings and a **warning fingerprint**: SHA-256 of the file's bytes and the sorted warnings. It is returned even when there are no warnings.
+  - **Confirm:**
+    1. Validate as today.
+    2. Recompute the warnings from current data. Refuse (409) unless they match the fingerprint sent back, and refuse (400) if there are warnings and they were not acknowledged. This happens before any write, including new-asset creation.
+    3. Create new assets, build the rows and resolve cash legs as today.
+    4. Write through `ingest_commit`, without a run or source key, passing each row's identical-row count and its broker-ID match counts. Under the owner lock the database refuses if any count has changed.
+    5. Record transfers exactly as today, from the rows `ingest_commit` returns.
+- **Database amendment (DEV only):** `ingest_commit` gains an optional parameter that re-checks, under the owner lock, the number of rows in a portfolio with a given broker-ID token and type. Left out, the function behaves exactly as before.
+- **Import page (minimum):** a warnings list; a tick box "I have reviewed N warnings" that enables Confirm; the fingerprint sent with confirm; a "preview again" message on a stale refusal.
+- **Unchanged:** the 10-column CSV format and headers, the Excel workbook outputs, C1/C3/C4/C15/C16/C17/C18, new-ticker confirmation and the 20-lookup cap, cash-leg rules, `created_at` ordering, transfer recording and the accounting engine.
+- **Conditions set at approval:**
+  - Broker-ID matching uses exact token boundaries and qualified identifiers.
+  - The additional database checks are restricted to the authorised owner's portfolios.
+  - A stale confirmation is refused even if the preview had no warnings.
+  - Genuine identical transactions keep today's behaviour.
+  - Acknowledged duplicate warnings remain permissible through the CSV fallback.
+  - A rejected database commit inserts no transactions. Existing non-financial side effects, such as assets created earlier in the same confirm, are documented, not described as "nothing written".
+- **Acceptance tests** (synthetic data only):
+  - **Existing CSV behaviour:** characterisation and other import tests pass; in the equivalence snapshots every change is explained and the rows written are identical; the shared row builder gives the same rows as before.
+  - **Duplicate warnings:** each kind detected; notes-only differences still warn as identical; empty IDs ignored; the same ID with a different type does not warn; `TID-123` does not match `TID-1234`; other owners' portfolios never consulted; twins in a file both import.
+  - **Acknowledgement:** warnings without acknowledgement refused (400); a wrong or old fingerprint, or a different file, refused (409); no write in either case.
+  - **Stale confirmation:** an identical row or a same-ID row added between preview and confirm is refused at the confirm re-check, and one added after that re-check is refused by the database under the lock, with no transactions written.
+  - **Concurrency (DEV database checks):** racing CSV confirms of the same row give one insert; a CSV confirm and a native commit for one owner run one after the other; different owners do not wait; the Batch 2 (56 + 13) and Batch 3b (27) checks still pass; a same-ID row with different values inserted in the gap is refused.
+  - **New assets:** created only after the warning check passes; the cap, manual currency and retry flow unchanged.
+  - **Transfers:** security TIN/TOT rows written through `ingest_commit` get their pending transfer records as today; CASH.* excluded; a transfer-recording failure is reported without undoing transactions, as today.
+  - **Financial regression:** the standard test set and type check pass; an end-to-end import through the real local API stores rows identical to the old path; DEV cash, holdings and realised figures identical before and after; the scratch-copy build passes.
+- **Out of scope:** excluding individual CSV rows, broker adapters and broker mode on the import page, held-run resolution, and production.
+
+**Phase 1, batch 5: implementation (2026-12-16), on DEV, accepted.**
+- **Server.** New broker-neutral module `src/lib/csvDuplicateWarnings.ts`: token extraction, identical-row and broker-ID indexes, the warnings, the fingerprint and the counts sent to `ingest_commit`. In `src/lib/importTransactions.ts`, the confirm stage's row building moved unchanged into `buildFinalRows`, used by preview and confirm. Existing rows are read only for the portfolios named in the file and owned by the user, paged past the 1000-row limit. If they cannot be read, preview and confirm both refuse ("fail closed").
+- **Confirm responses.** No fingerprint: 400 `preview_required`. Warnings not acknowledged: 400 `warnings_not_acknowledged`. Fingerprint differs from current data or the file: 409 `stale_preview`. All three happen before any asset is created or any row written. A database refusal under the lock is also 409 `stale_preview` ("No transactions were imported…"). If new assets were confirmed in that attempt, the response says they were created before the check and remain. Any other database error, including a genuine serialization failure (`40001`), keeps the existing "Insert failed" 500.
+- **Rows returned past 1000.** `ingest_commit` called through the API returns at most 1000 rows. When fewer come back than were written, the written rows are read back exactly (same `created_at`, portfolio, asset, type, date and quantity, one match each) for transfer recording. Any ambiguity is reported as a transfer-recording error, as today, without guessing and without undoing transactions.
+- **Import page.** A "Possible duplicates" count, the warnings list (row, portfolio, message), the identical-rows-in-file note, the "I have reviewed N warnings" tick box that enables Confirm when there are warnings, the fingerprint and acknowledgement sent with confirm, and the preview cleared on a stale refusal. Nothing else changed.
+- **Migration `20261219090000_ingest_commit_broker_id_recheck`.** `ingest_commit` gains its last parameter, `p_expected_id_matches` (portfolio, type, token, count). Tokens are validated against the four qualified formats and counted with the same whole-token rule as the application. The portfolios named join the ownership check, so another owner's portfolio is refused even with no rows. Left out, the function behaves as before.
+- **Stale-plan error code (`HH409`).** The trial showed that through the API a `40001` refusal is retried automatically by PostgREST until its 60-second gateway timeout. The user then saw "upstream server is timing out", and in principle a retry could have succeeded after the caller had been told it failed. The four deliberate stale-plan refusals now use `HH409`; their conditions and messages are unchanged and genuine serialization failures keep `40001`. The native path (`commit.ts`) needed no change: it records the code on the failed run as before, now `HH409`. The Batch 2 check expectations and the native unit-test mocks were updated to match.
+- **Applied to DEV** with the established safeguards: a verified backup (restored into a scratch database, all 10 tables identical), the first version trialled then rolled back (function identical to before, data and accounting identical), and the amended version applied, rolled back and re-applied, each step verified. The rollback script, the previous function and both migration versions are in the evidence store. Not on PROD.
+- **PROD prerequisite (database migrations).** This code must not be deployed to PROD until these DEV migrations have each been approved for, applied to and verified on PROD, in order:
+  1. `20261217090000` (Batch 2 foundation, including `portfolios.ingest_baseline`)
+  2. `20261218090000` (Batch 3b run binding)
+  3. `20261219090000` (Batch 5 broker-ID re-check and `HH409`)
+
+  The import route reads `ingest_baseline` and calls the six-parameter `ingest_commit`. Without these migrations, every CSV preview and confirm would fail. None of them is on PROD.
+
+Verification on DEV (2026-12-16):
+- **Unit and route tests.** 37 new tests: 17 for the warnings module and 20 for the route, covering warnings, acknowledgement, stale refusals, new assets, transfers and the read-back. All 1040 pass (1003 before, plus 37). The type check passes.
+- **Existing behaviour.** All 87 characterisation tests pass, with one expectation naming the extra `ingest_baseline` column. Every equivalence-snapshot change is explained, and the rows written are identical in every scenario. The one changed response: a failure to read FX rates is now the duplicate-check "Nothing was imported. Please retry." 500, instead of the generic server error.
+- **Deliberately broken safeguards.** All 17 versions were caught. One, broker-ID matching that ignores the transaction type, first survived and was caught after adding the reverse-direction test.
+- **DEV database checks** (`tests/db/broker-ingestion-csv.check.ts`, 35 checks) all pass. They cover:
+  - token-rule parity with the application, malformed input and other owners' portfolios
+  - stale counts and the legacy call
+  - stored rows identical to the former direct insert
+  - re-preview warnings, acknowledgement and acknowledged duplicates
+  - stale-after-preview refusal
+  - gap refusals under the lock for an identical row and for a same-ID row, plus a control showing that the same-ID row would otherwise import
+  - racing confirms, owner-lock waiting and different owners not waiting
+  - transfers, and a 1001-row import
+  - through the real local API: a CSV import identical to the library path, a repeated confirm refused, and other owners not matched
+  - a refusal under the lock for both CSV and native imports, answered within 1.5 s of the lock being released, with no automatic retry, the preview-again response, and no transactions written
+  - after the cause was undone, the refused request never succeeded, and a repeated native run returned its stored failure
+- **Earlier database checks.** Batch 2 foundation (56), concurrency (13), Batch 3b runs (27) and C18 all pass on the amended function.
+- **DEV before and after.** Data fingerprints and accounting results are identical before the migration and after all tests. No synthetic users, portfolios, assets, runs or transactions remain.
+- **Build.** The scratch-copy build passes with only the existing Supabase/Edge Runtime warnings. Lint reports 12 more `any`-type findings in the import route, from moving existing code into functions in the file's existing style; the build ignores lint, as before.
+- **Recorded lint warnings.** `src/lib/importTransactions.ts` has 29 lint findings: 28 `no-explicit-any` and 1 `prefer-const`. The committed Batch 4 version had 17. The 12 new ones are all `no-explicit-any`, on the helper functions the existing preview and confirm code moved into. `src/app/import/page.tsx` is unchanged at 3, and `src/lib/csvDuplicateWarnings.ts` has none. They are style findings, not defects, and the build is configured to ignore lint (`next.config` `ignoreDuringBuilds`). Tightening them is a possible later clean-up, not part of this batch.
+- **Accepted** 2026-12-16.

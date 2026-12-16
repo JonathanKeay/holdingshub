@@ -38,6 +38,11 @@ import { resolveConfirmTickerMeta } from '@/lib/confirmTickerMetaResolution';
 import { enrichNewAssetDomain } from '@/lib/newAssetDomainEnrichment';
 import { fetchCompanyWeburlFromFinnhub } from '@/lib/logo';
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { selectAll, toPlainDate } from '@/lib/ingest/commit';
+import {
+  computeCsvWarnings, warningFingerprint, describeWarning, indexExisting, commitExpectations,
+  type CandidateRow, type CsvWarning, type CsvInfo, type CsvDuplicateIndex, type ExistingTransaction,
+} from '@/lib/csvDuplicateWarnings';
 
 // Best-effort corporate-domain discovery for a brand-new asset (see the
 // insert loop below and src/lib/newAssetDomainEnrichment.ts). Applied
@@ -285,7 +290,7 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
   // portfolio by name-guessing. `assets` and `asset_aliases` are shared
   // reference data and are deliberately NOT scoped by user.
   const [portfoliosResult, assetsResult, assetAliasesResult] = await Promise.all([
-    supabase.from('portfolios').select('id, name, base_currency, import_name').eq('user_id', userId),
+    supabase.from('portfolios').select('id, name, base_currency, import_name, ingest_baseline').eq('user_id', userId),
     // include resolved_ticker so we can match CSVs against both ticker and resolved_ticker
     supabase.from('assets').select('id, ticker, currency, status, resolved_ticker'),
     supabase.from('asset_aliases').select('alias, asset_id'),
@@ -436,6 +441,17 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
     return respond(safe({ message: 'Server error during import', error: String(err) }), { status: 500 });
   }
 
+  // Map portfolios by id with base_currency exposed as `currency`
+  const portfoliosById = Object.fromEntries(
+    (portfolios ?? []).map((p) => [p.id, { name: (p as any).name, currency: (p as any).base_currency ?? null }])
+  );
+
+  // Batch 5: each portfolio's verified baseline (natively managed portfolios
+  // only); a CSV row dated after it is a warning (§9).
+  const baselines: Record<string, string | null> = Object.fromEntries(
+    (portfolios ?? []).map((p) => [p.id, (p as any).ingest_baseline ?? null])
+  );
+
   // -------- Preview stage --------
   if (stage === 'preview') {
     const MAX_LOOKUPS = 20;
@@ -465,6 +481,16 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       })
     );
 
+    // Batch 5: duplicate warnings (preview only shows them; which rows import
+    // is unchanged). Fails closed: no preview without the check.
+    let dupCheck: DuplicateCheck;
+    try {
+      dupCheck = await loadDuplicateCheck(supabase, cleaned, assets ?? [], aliases, portfoliosById, baselines, csvText);
+    } catch (err) {
+      console.error('Import duplicate check failed:', err);
+      return respond(safe({ message: 'Failed to check this file for duplicates. Please retry.' }), { status: 500 });
+    }
+
     return respond(safe({
       message: 'Preview complete',
       validCount: cleaned.length,
@@ -476,6 +502,9 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       omittedNewTickers,
       errors,
       availablePortfolios,
+      warnings: presentWarnings(dupCheck.warnings, portfoliosById),
+      warningInfo: dupCheck.info,
+      warningFingerprint: dupCheck.fingerprint,
     }));
   }
 
@@ -496,6 +525,55 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       { status: 400 }
     );
   }
+
+  // Batch 5: the duplicate warnings are recomputed from current data before
+  // anything is written (including new assets) and must be exactly the ones
+  // the preview showed: the same file and the same warnings, even when there
+  // were none. Acknowledgement is required when there are any.
+  const submittedFingerprint = (() => {
+    const v = formData.get('warningFingerprint');
+    return typeof v === 'string' ? v.trim() : '';
+  })();
+  if (!submittedFingerprint) {
+    return respond(
+      safe({
+        code: 'preview_required',
+        message: 'Nothing was imported: this confirmation does not come from a preview. Select Preview Import, review the result, then confirm.',
+        availablePortfolios,
+      }),
+      { status: 400 }
+    );
+  }
+  let dupCheck: DuplicateCheck;
+  try {
+    dupCheck = await loadDuplicateCheck(supabase, cleaned, assets ?? [], aliases, portfoliosById, baselines, csvText);
+  } catch (err) {
+    console.error('Import duplicate check failed:', err);
+    return respond(safe({ message: 'Failed to check this file for duplicates. Nothing was imported. Please retry.' }), { status: 500 });
+  }
+  if (dupCheck.fingerprint !== submittedFingerprint) {
+    return respond(
+      safe({
+        code: 'stale_preview',
+        message: STALE_PREVIEW_MESSAGE,
+        warnings: presentWarnings(dupCheck.warnings, portfoliosById),
+        availablePortfolios,
+      }),
+      { status: 409 }
+    );
+  }
+  if (dupCheck.warnings.length > 0 && formData.get('acknowledgeWarnings') !== 'true') {
+    return respond(
+      safe({
+        code: 'warnings_not_acknowledged',
+        message: `Nothing was imported: this file has ${dupCheck.warnings.length} duplicate warning${dupCheck.warnings.length > 1 ? 's' : ''}. Review them and tick the acknowledgement before confirming.`,
+        warnings: presentWarnings(dupCheck.warnings, portfoliosById),
+        availablePortfolios,
+      }),
+      { status: 400 }
+    );
+  }
+
 
   const confirmedTickersRaw = formData.get('confirmedTickers');
   const confirmedTickers = Array.isArray(confirmedTickersRaw)
@@ -599,41 +677,7 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
 
   // Refresh assets map
   const { data: updatedAssets } = await supabase.from('assets').select('id, ticker, currency, resolved_ticker');
-  const assetsMap: Record<string, { id: string | null; currency: string | null }> = {};
-  for (const a of (updatedAssets ?? [])) {
-    const tk = (a.ticker ?? '').toString().toUpperCase();
-    const rt = (a.resolved_ticker ?? '').toString().toUpperCase();
-    const baseNoL = tk.replace(/\.L$/, '');
-
-    // map canonical forms so later checks succeed for minor variations
-    assetsMap[tk] = { id: a.id, currency: a.currency };
-    assetsMap[baseNoL] = assetsMap[baseNoL] || { id: a.id, currency: a.currency };
-    assetsMap[`${baseNoL}.L`] = assetsMap[`${baseNoL}.L`] || { id: a.id, currency: a.currency };
-    if (rt) {
-      assetsMap[rt] = assetsMap[rt] || { id: a.id, currency: a.currency };
-      const rNoL = rt.replace(/\.L$/, '');
-      assetsMap[rNoL] = assetsMap[rNoL] || { id: a.id, currency: a.currency };
-    }
-  }
-  // Also index by alias, so a row whose raw ticker is an alias (e.g.
-  // "CAKE.US") resolves here exactly like its canonical ticker does — the
-  // same `aliases` list fetched at the top of this request (aliases are
-  // never created by this route, so it's still accurate here). Without
-  // this, a row would resolve correctly during cleaning (via
-  // resolveImportTicker) but then fail to find itself in assetsMap below,
-  // since assetsMap is otherwise keyed only by real ticker/resolved_ticker
-  // strings.
-  const updatedAssetsById = new Map((updatedAssets ?? []).map((a) => [a.id, a]));
-  for (const al of aliases) {
-    const aliasKey = (al.alias ?? '').toString().toUpperCase();
-    const target = updatedAssetsById.get(al.asset_id);
-    if (!aliasKey || !target || assetsMap[aliasKey]) continue;
-    assetsMap[aliasKey] = { id: target.id, currency: target.currency };
-  }
-  // Map portfolios by id with base_currency exposed as `currency`
-  const portfoliosById = Object.fromEntries(
-    (portfolios ?? []).map((p) => [p.id, { name: (p as any).name, currency: (p as any).base_currency ?? null }])
-  );
+  const assetsMap = buildAssetsMap(updatedAssets ?? [], aliases);
 
   // All-or-nothing ticker-resolution gate: after asset confirmation/creation
   // above, every transaction row must reference a ticker that now resolves
@@ -665,10 +709,230 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
     );
   }
 
-  // Bulk-fetch the local FX cache for every distinct trade date in this
-  // import, once, up front (not per-row). This is the ONLY FX lookup this
-  // route performs for the cash-leg fallback fix below — no external FX
-  // calls are made, matching the local-fx_rates-cache-or-nothing rule.
+  // The local FX cache for every distinct trade date in this import, read
+  // once, up front, by the duplicate check above (see loadFxQuotes). This is
+  // the ONLY FX lookup this import performs for the cash-leg fallback — no
+  // external FX calls are made, matching the local-fx_rates-cache-or-nothing rule.
+  const fxQuotesByDate = dupCheck.fxQuotesByDate;
+
+  // Each row gets its own strictly-increasing created_at from this base
+  // (see buildFinalRows for why).
+  const importBaseTimeMs = Date.now();
+  const { finalRows, skippedCashLeg, blankCashSkipCount } =
+    buildFinalRows(cleaned, assetsMap, portfoliosById, fxQuotesByDate, importBaseTimeMs);
+
+  if (finalRows.length === 0) {
+    return respond(
+      safe({ message: 'No transactions to insert', errors, skippedCashLeg, availablePortfolios }),
+      { status: 400 }
+    );
+  }
+
+  // Insert transactions through ingest_commit (Batch 5): one database
+  // transaction under the owner's insert lock, exactly the prepared rows
+  // (values, created_at and order unchanged), all-or-nothing as before. Under
+  // that lock it re-checks the duplicate picture this confirm acknowledged:
+  // each row's count of identical existing rows and, for every broker ID in
+  // the rows' notes, the count of existing rows with it. If either changed it
+  // refuses and inserts no transactions. Assets created above for confirmed
+  // new tickers are not rolled back (as for the other refusals after that step).
+  const { expectedIdentical, expectedIdMatches } = commitExpectations(finalRows, dupCheck.index);
+  const createdTickers = tickerMetas.map((m) => m.ticker).filter((t) => t !== 'GBP');
+  let insertedRows: any[] = [];
+  try {
+    const { data: insertData, error: insertError } = await supabase.rpc('ingest_commit', {
+      p_user_id: userId,
+      p_rows: finalRows,
+      p_expected_identical: expectedIdentical,
+      p_expected_id_matches: expectedIdMatches,
+    });
+    if (insertError) {
+      if (isStalePlanError(insertError)) {
+        return respond(
+          safe({
+            code: 'stale_preview',
+            message: STALE_COMMIT_MESSAGE + (createdTickers.length > 0
+              ? ` The new asset${createdTickers.length > 1 ? 's' : ''} confirmed in this attempt (${createdTickers.join(', ')}) ${createdTickers.length > 1 ? 'were' : 'was'} created before this check and ${createdTickers.length > 1 ? 'remain' : 'remains'}.`
+              : ''),
+            availablePortfolios,
+          }),
+          { status: 409 }
+        );
+      }
+      console.error('Import INSERT error:', insertError, { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) });
+      return respond(
+        safe({
+          message: 'Insert failed',
+          error: insertError.message ?? insertError,
+          debug: { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) },
+        }),
+        { status: 500 }
+      );
+    }
+    insertedRows = (insertData as any[] | null) ?? [];
+  } catch (err: any) {
+    console.error('Import exception:', err, { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) });
+    return respond(
+      safe({
+        message: 'Insert exception',
+        error: String(err),
+        debug: { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) },
+      }),
+      { status: 500 }
+    );
+  }
+  // The API returns at most 1000 rows from a database function (the previous
+  // direct insert returned them all). The transactions are already committed;
+  // only the list used for transfer recording below is affected, so a
+  // shortened list is replaced by the committed rows, read back exactly.
+  let readBackError: string | null = null;
+  if (insertedRows.length !== finalRows.length) {
+    try {
+      insertedRows = await readBackInsertedRows(supabase, finalRows);
+    } catch (err: any) {
+      readBackError = String(err?.message ?? err);
+      insertedRows = [];
+    }
+  }
+
+  // Transfer persistence integration (Phase 2): for any security TOT/TIN
+  // rows in this import, create their pending_out/pending_in transfer
+  // record and surface any candidate matches. This is a SEPARATE write
+  // from the transactions insert above, which has already succeeded and
+  // committed — a failure here is reported, never used to roll back or
+  // otherwise touch the transaction rows, which remain exactly as
+  // imported. A TOT/TIN with no transfer record simply behaves exactly as
+  // it always has (today's unchanged legacy behaviour) — untracked, not
+  // broken. Live holdings replay and Definition B are not touched by this
+  // call; it only ever reads transaction history (to replay a source
+  // holding for parcel capture) and writes to the `transfers` table.
+  let transferResult: Awaited<ReturnType<typeof processImportedTransfers>> = { created: [], suggestions: {}, errors: [] };
+  const assetTickerById: Record<string, string> = {};
+  for (const a of (updatedAssets ?? [])) {
+    if (a?.id) assetTickerById[a.id] = (a.ticker ?? '').toString();
+  }
+  if (readBackError) {
+    transferResult = { created: [], suggestions: {}, errors: [{ transactionId: 'unknown', error: `Transactions were imported, but they could not be read back for transfer recording: ${readBackError}` }] };
+  } else try {
+    transferResult = await processImportedTransfers(supabase, insertedRows, assetTickerById, userId);
+  } catch (err: any) {
+    console.error('Transfer persistence integration error (transactions already committed):', err);
+    transferResult = { created: [], suggestions: {}, errors: [{ transactionId: 'unknown', error: String(err) }] };
+  }
+
+  const conversionSkipCount = skippedCashLeg.length - blankCashSkipCount;
+  const skippedParts = [
+    conversionSkipCount > 0
+      ? `${conversionSkipCount} row${conversionSkipCount > 1 ? 's' : ''} skipped — no reliable currency conversion`
+      : null,
+    blankCashSkipCount > 0
+      ? `${blankCashSkipCount} row${blankCashSkipCount > 1 ? 's' : ''} skipped — required cash_value was blank`
+      : null,
+  ].filter(Boolean);
+  const skippedNote = skippedParts.length > 0 ? ` ${skippedParts.join('; ')} (see skippedCashLeg).` : '';
+  // C16: rows dropped by validation or portfolio matching are reported with
+  // the same reason text the preview shows. Reporting only; which rows
+  // import is unchanged.
+  const rejectedRows = errors.map((e) => ({
+    row: e.row as number,
+    reason: (e.issues ?? []).map((iss: any) => iss?.message ?? JSON.stringify(iss)).join('; '),
+  }));
+  const rejectedNote = rejectedRows.length > 0
+    ? ` ${rejectedRows.length} row${rejectedRows.length > 1 ? 's' : ''} rejected — failed validation or portfolio matching (see rejectedRows).`
+    : '';
+  const ignoredNote = ignoredRows.length > 0
+    ? ` ${ignoredRows.length} 'GBP' placeholder row${ignoredRows.length > 1 ? 's' : ''} ignored (see ignoredRows).`
+    : '';
+  const suggestionCount = Object.values(transferResult.suggestions).reduce((n, s) => n + s.length, 0);
+  const transferNote = transferResult.created.length > 0
+    ? ` ${transferResult.created.length} pending transfer record${transferResult.created.length > 1 ? 's' : ''} recorded` +
+      (suggestionCount > 0 ? ` (${suggestionCount} candidate match${suggestionCount > 1 ? 'es' : ''} found — not linked automatically).` : '.')
+    : '';
+  const transferErrorNote = transferResult.errors.length > 0
+    ? ` ${transferResult.errors.length} transfer record${transferResult.errors.length > 1 ? 's' : ''} could not be created — affected rows remain imported but untracked as transfers (see transferResult.errors).`
+    : '';
+
+  return respond(safe({
+    message: `Imported ${finalRows.length} transaction${finalRows.length > 1 ? 's' : ''}.${rejectedNote}${ignoredNote}${skippedNote}${transferNote}${transferErrorNote}`,
+    skippedCashLeg,
+    rejectedRows,
+    ignoredRows,
+    transferResult,
+  }));
+}
+
+// ---------- Shared by both stages (Batch 5) ----------
+
+type CleanedRow = { raw: any; portfolio_id: string; asset_id: string | null; rowNum: number };
+type AssetsMap = Record<string, { id: string | null; currency: string | null }>;
+
+const STALE_PREVIEW_MESSAGE =
+  'Nothing was imported: the file or the existing transactions have changed since the preview, so its duplicate warnings no longer apply. Select Preview Import again.';
+const STALE_COMMIT_MESSAGE =
+  'No transactions were imported: a matching transaction was recorded after the preview was checked, so its duplicate warnings no longer apply. Select Preview Import again.';
+
+/** The columns the duplicate check reads from existing transactions. */
+const DUPLICATE_CHECK_COLUMNS = 'portfolio_id, asset_id, type, date, quantity, price, fee, cash_value, notes';
+
+/**
+ * ingest_commit's deliberate refusal because the duplicate picture changed
+ * (it inserted no transactions): SQLSTATE HH409, never retried by the API
+ * layer. Any other error, including a genuine serialization failure (40001),
+ * keeps the existing "Insert failed" handling.
+ */
+function isStalePlanError(err: { code?: string; message?: string }): boolean {
+  return err?.code === 'HH409';
+}
+
+/**
+ * The type a row is stored with: buildFinalRows' own rule (a generic
+ * transfer is TOT when its quantity is negative, else TIN).
+ */
+export function finalTypeOf(raw: { transaction_type: string; quantity?: number | null }): CanonicalType {
+  const canonical = canonicalizeType(raw.transaction_type);
+  if (canonical === 'TRANSFER_GENERIC') return Number(raw.quantity ?? 0) < 0 ? 'TOT' : 'TIN';
+  return canonical;
+}
+
+function buildAssetsMap(
+  updatedAssets: Array<{ id: string; ticker: string | null; currency: string | null; resolved_ticker?: string | null }>,
+  aliases: ImportAssetAlias[]
+): AssetsMap {
+  const assetsMap: Record<string, { id: string | null; currency: string | null }> = {};
+  for (const a of (updatedAssets ?? [])) {
+    const tk = (a.ticker ?? '').toString().toUpperCase();
+    const rt = (a.resolved_ticker ?? '').toString().toUpperCase();
+    const baseNoL = tk.replace(/\.L$/, '');
+
+    // map canonical forms so later checks succeed for minor variations
+    assetsMap[tk] = { id: a.id, currency: a.currency };
+    assetsMap[baseNoL] = assetsMap[baseNoL] || { id: a.id, currency: a.currency };
+    assetsMap[`${baseNoL}.L`] = assetsMap[`${baseNoL}.L`] || { id: a.id, currency: a.currency };
+    if (rt) {
+      assetsMap[rt] = assetsMap[rt] || { id: a.id, currency: a.currency };
+      const rNoL = rt.replace(/\.L$/, '');
+      assetsMap[rNoL] = assetsMap[rNoL] || { id: a.id, currency: a.currency };
+    }
+  }
+  // Also index by alias, so a row whose raw ticker is an alias (e.g.
+  // "CAKE.US") resolves here exactly like its canonical ticker does — the
+  // same `aliases` list fetched at the top of this request (aliases are
+  // never created by this route, so it's still accurate here). Without
+  // this, a row would resolve correctly during cleaning (via
+  // resolveImportTicker) but then fail to find itself in assetsMap below,
+  // since assetsMap is otherwise keyed only by real ticker/resolved_ticker
+  // strings.
+  const updatedAssetsById = new Map((updatedAssets ?? []).map((a) => [a.id, a]));
+  for (const al of aliases) {
+    const aliasKey = (al.alias ?? '').toString().toUpperCase();
+    const target = updatedAssetsById.get(al.asset_id);
+    if (!aliasKey || !target || assetsMap[aliasKey]) continue;
+    assetsMap[aliasKey] = { id: target.id, currency: target.currency };
+  }
+  return assetsMap;
+}
+
+async function loadFxQuotes(supabase: SupabaseClient, cleaned: CleanedRow[]): Promise<Record<string, Record<string, number>>> {
   const distinctDates = Array.from(new Set(cleaned.map((r) => r.raw.date_time).filter(Boolean)));
   const fxQuotesByDate: Record<string, Record<string, number>> = {};
   if (distinctDates.length > 0) {
@@ -680,11 +944,27 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       if (row?.date) fxQuotesByDate[row.date] = row.quotes as Record<string, number>;
     }
   }
+  return fxQuotesByDate;
+}
 
+/**
+ * Builds the transaction rows exactly as the confirm stage stores them (moved
+ * unchanged out of the confirm stage in Batch 5, so the preview's duplicate
+ * check compares the very values confirm would write). `rowNums` gives each
+ * final row's CSV row number.
+ */
+export function buildFinalRows(
+  cleaned: CleanedRow[],
+  assetsMap: AssetsMap,
+  portfoliosById: Record<string, any>,
+  fxQuotesByDate: Record<string, Record<string, number>>,
+  importBaseTimeMs: number
+) {
   // Build final transaction rows. A plain loop (not filter().map()) so a
   // BUY/SELL row that fails the cash-leg fallback check can be skipped and
   // reported, rather than silently inserted with a fabricated conversion.
   const finalRows: any[] = [];
+  const rowNums: number[] = []; // each final row's CSV row number
   const skippedCashLeg: { row: number; ticker: string; date: string; portfolio: string; reason: string }[] = [];
   // C15: rows skipped because a required cash_value was blank. Counted
   // separately so the summary message never calls them an FX problem.
@@ -718,7 +998,6 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
   // row its own strictly-increasing created_at (1ms apart, in the same
   // order the CSV rows were read) preserves that intended order without
   // changing any replay/engine code.
-  const importBaseTimeMs = Date.now();
 
   for (const row of cleaned) {
     const base = normalizeTicker(row.raw.ticker);
@@ -759,6 +1038,7 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       price = 0;
       fee = 0;
       settle_value = 0;
+      rowNums.push(row.rowNum);
       finalRows.push({
         portfolio_id: row.portfolio_id,
         asset_id: assetsMap[tickerKey]?.id,
@@ -871,6 +1151,7 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       cash_fx_to_portfolio = fxrate;
     }
 
+    rowNums.push(row.rowNum);
     finalRows.push({
       portfolio_id: row.portfolio_id,
       asset_id: assetMeta.id,
@@ -891,109 +1172,80 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       split_factor,
     });
   }
+  return { finalRows, rowNums, skippedCashLeg, blankCashSkipCount };
+}
 
-  if (finalRows.length === 0) {
-    return respond(
-      safe({ message: 'No transactions to insert', errors, skippedCashLeg, availablePortfolios }),
-      { status: 400 }
-    );
-  }
+type DuplicateCheck = {
+  warnings: CsvWarning[];
+  info: CsvInfo[];
+  fingerprint: string;
+  index: CsvDuplicateIndex;
+  fxQuotesByDate: Record<string, Record<string, number>>;
+};
 
-  // Insert transactions. .select() is required here (beyond the pre-existing
-  // insert) so we get back the generated ids for any TOT/TIN rows — needed
-  // to create their pending transfer records below. This does not change
-  // the atomicity of this statement: it is still one INSERT of the whole
-  // batch, all-or-nothing, exactly as before.
-  let insertedRows: any[] = [];
-  try {
-    const { data: insertData, error: insertError } = await supabase
-      .from('transactions')
-      .insert(finalRows)
-      .select('id, portfolio_id, asset_id, type, quantity, date, notes');
-    if (insertError) {
-      console.error('Import INSERT error:', insertError, { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) });
-      return respond(
-        safe({
-          message: 'Insert failed',
-          error: insertError.message ?? insertError,
-          debug: { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) },
-        }),
-        { status: 500 }
-      );
-    }
-    insertedRows = insertData ?? [];
-  } catch (err: any) {
-    console.error('Import exception:', err, { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) });
-    return respond(
-      safe({
-        message: 'Insert exception',
-        error: String(err),
-        debug: { finalRowsCount: finalRows.length, sampleRows: finalRows.slice(0, 3) },
-      }),
-      { status: 500 }
-    );
-  }
+/**
+ * Duplicate warnings for a file, from current data, computed identically at
+ * preview and at confirm. Reads only the file's own portfolios (all of them
+ * the caller's own: rows were matched against the caller's portfolios only),
+ * every transaction of them, page by page. Throws on any read failure.
+ */
+async function loadDuplicateCheck(
+  supabase: SupabaseClient,
+  cleaned: CleanedRow[],
+  assets: ImportAsset[],
+  aliases: ImportAssetAlias[],
+  portfoliosById: Record<string, any>,
+  baselines: Record<string, string | null>,
+  csvText: string
+): Promise<DuplicateCheck> {
+  const fxQuotesByDate = await loadFxQuotes(supabase, cleaned);
+  const portfolioIds = Array.from(new Set(cleaned.map((r) => r.portfolio_id))).sort();
+  const existing = portfolioIds.length === 0 ? [] : await selectAll<ExistingTransaction>(() =>
+    supabase.from('transactions').select(DUPLICATE_CHECK_COLUMNS).in('portfolio_id', portfolioIds));
+  // Rows whose asset already exists are built exactly as confirm would build
+  // them; a row for a ticker not yet created cannot match a stored row by value.
+  const pre = buildFinalRows(cleaned, buildAssetsMap(assets as any[], aliases), portfoliosById, fxQuotesByDate, 0);
+  const builtByRow = new Map<number, any>(pre.rowNums.map((n, i) => [n, pre.finalRows[i]]));
+  const rows: CandidateRow[] = cleaned.map((r) => {
+    const built = builtByRow.get(r.rowNum);
+    return {
+      rowNum: r.rowNum,
+      portfolio_id: r.portfolio_id,
+      type: built?.type ?? finalTypeOf(r.raw),
+      date: r.raw.date_time,
+      notes: r.raw.notes ?? null,
+      built,
+    };
+  });
+  const { warnings, info } = computeCsvWarnings({ rows, existing, baselines });
+  return { warnings, info, fingerprint: warningFingerprint(csvText, warnings), index: indexExisting(existing), fxQuotesByDate };
+}
 
-  // Transfer persistence integration (Phase 2): for any security TOT/TIN
-  // rows in this import, create their pending_out/pending_in transfer
-  // record and surface any candidate matches. This is a SEPARATE write
-  // from the transactions insert above, which has already succeeded and
-  // committed — a failure here is reported, never used to roll back or
-  // otherwise touch the transaction rows, which remain exactly as
-  // imported. A TOT/TIN with no transfer record simply behaves exactly as
-  // it always has (today's unchanged legacy behaviour) — untracked, not
-  // broken. Live holdings replay and Definition B are not touched by this
-  // call; it only ever reads transaction history (to replay a source
-  // holding for parcel capture) and writes to the `transfers` table.
-  let transferResult: Awaited<ReturnType<typeof processImportedTransfers>> = { created: [], suggestions: {}, errors: [] };
-  const assetTickerById: Record<string, string> = {};
-  for (const a of (updatedAssets ?? [])) {
-    if (a?.id) assetTickerById[a.id] = (a.ticker ?? '').toString();
-  }
-  try {
-    transferResult = await processImportedTransfers(supabase, insertedRows, assetTickerById, userId);
-  } catch (err: any) {
-    console.error('Transfer persistence integration error (transactions already committed):', err);
-    transferResult = { created: [], suggestions: {}, errors: [{ transactionId: 'unknown', error: String(err) }] };
-  }
+function presentWarnings(warnings: CsvWarning[], portfoliosById: Record<string, any>) {
+  return warnings.map((w) => ({ ...w, portfolio: portfoliosById[w.portfolioId]?.name ?? w.portfolioId, message: describeWarning(w) }));
+}
 
-  const conversionSkipCount = skippedCashLeg.length - blankCashSkipCount;
-  const skippedParts = [
-    conversionSkipCount > 0
-      ? `${conversionSkipCount} row${conversionSkipCount > 1 ? 's' : ''} skipped — no reliable currency conversion`
-      : null,
-    blankCashSkipCount > 0
-      ? `${blankCashSkipCount} row${blankCashSkipCount > 1 ? 's' : ''} skipped — required cash_value was blank`
-      : null,
-  ].filter(Boolean);
-  const skippedNote = skippedParts.length > 0 ? ` ${skippedParts.join('; ')} (see skippedCashLeg).` : '';
-  // C16: rows dropped by validation or portfolio matching are reported with
-  // the same reason text the preview shows. Reporting only; which rows
-  // import is unchanged.
-  const rejectedRows = errors.map((e) => ({
-    row: e.row as number,
-    reason: (e.issues ?? []).map((iss: any) => iss?.message ?? JSON.stringify(iss)).join('; '),
-  }));
-  const rejectedNote = rejectedRows.length > 0
-    ? ` ${rejectedRows.length} row${rejectedRows.length > 1 ? 's' : ''} rejected — failed validation or portfolio matching (see rejectedRows).`
-    : '';
-  const ignoredNote = ignoredRows.length > 0
-    ? ` ${ignoredRows.length} 'GBP' placeholder row${ignoredRows.length > 1 ? 's' : ''} ignored (see ignoredRows).`
-    : '';
-  const suggestionCount = Object.values(transferResult.suggestions).reduce((n, s) => n + s.length, 0);
-  const transferNote = transferResult.created.length > 0
-    ? ` ${transferResult.created.length} pending transfer record${transferResult.created.length > 1 ? 's' : ''} recorded` +
-      (suggestionCount > 0 ? ` (${suggestionCount} candidate match${suggestionCount > 1 ? 'es' : ''} found — not linked automatically).` : '.')
-    : '';
-  const transferErrorNote = transferResult.errors.length > 0
-    ? ` ${transferResult.errors.length} transfer record${transferResult.errors.length > 1 ? 's' : ''} could not be created — affected rows remain imported but untracked as transfers (see transferResult.errors).`
-    : '';
-
-  return respond(safe({
-    message: `Imported ${finalRows.length} transaction${finalRows.length > 1 ? 's' : ''}.${rejectedNote}${ignoredNote}${skippedNote}${transferNote}${transferErrorNote}`,
-    skippedCashLeg,
-    rejectedRows,
-    ignoredRows,
-    transferResult,
-  }));
+/**
+ * The committed rows of this import, read back by their exact created_at
+ * (each import's own, 1 ms apart) and portfolio, in the order written. Each
+ * row must match exactly one stored row on portfolio, created_at, asset,
+ * type, date and quantity; anything else throws rather than guessing.
+ */
+async function readBackInsertedRows(supabase: SupabaseClient, finalRows: any[]): Promise<any[]> {
+  const portfolioIds = Array.from(new Set(finalRows.map((r) => r.portfolio_id as string))).sort();
+  const times = finalRows.map((r) => Date.parse(r.created_at));
+  const from = new Date(Math.min(...times)).toISOString();
+  const to = new Date(Math.max(...times)).toISOString();
+  const stored = await selectAll<any>(() =>
+    supabase.from('transactions').select('id, portfolio_id, asset_id, type, quantity, date, notes, created_at')
+      .in('portfolio_id', portfolioIds).gte('created_at', from).lte('created_at', to));
+  return finalRows.map((r) => {
+    const t = Date.parse(r.created_at);
+    const hits = stored.filter((s) => s.portfolio_id === r.portfolio_id && Date.parse(s.created_at) === t &&
+      s.asset_id === r.asset_id && s.type === r.type && toPlainDate(s.date) === r.date && Number(s.quantity) === Number(r.quantity));
+    if (hits.length !== 1) throw new Error(`could not identify the stored row for ${r.type} on ${r.date}`);
+    const s = hits[0];
+    // Exactly the fields ingest_commit returns, for processImportedTransfers.
+    return { id: s.id, portfolio_id: s.portfolio_id, asset_id: s.asset_id, type: s.type, quantity: s.quantity, date: s.date, notes: s.notes };
+  });
 }

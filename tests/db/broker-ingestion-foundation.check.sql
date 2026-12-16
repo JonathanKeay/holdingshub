@@ -76,20 +76,20 @@ language sql as $$
 $$;
 
 -- 23505 unique_violation, 23514 check_violation, 42501 insufficient_privilege /
--- permission denied, 40001 serialization_failure (stale plan), 22023 invalid parameter.
+-- permission denied, HH409 stale plan (deliberate refusal; 40001 until batch 5), 22023 invalid parameter.
 
 -- ---------------------------------------------------------------- 1. permissions
 do $$ begin
   perform pg_temp.check('anon cannot execute ingest_commit',
-    not has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid)', 'execute'));
+    not has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute'));
   perform pg_temp.check('authenticated cannot execute ingest_commit',
-    not has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid)', 'execute'));
+    not has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute'));
   perform pg_temp.check('service_role can execute ingest_commit',
-    has_function_privilege('service_role', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid)', 'execute'));
+    has_function_privilege('service_role', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute'));
   perform pg_temp.check('ingest_commit is SECURITY INVOKER (no privilege elevation)',
-    not (select prosecdef from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid)'::regprocedure));
+    not (select prosecdef from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)'::regprocedure));
   perform pg_temp.check('ingest_commit has a fixed search_path',
-    (select proconfig::text from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid)'::regprocedure) like '%search_path=public, pg_temp%');
+    (select proconfig::text from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)'::regprocedure) like '%search_path=public, pg_temp%');
   perform pg_temp.check('anon/authenticated have no access to import_runs',
     not has_table_privilege('anon', 'public.import_runs', 'select,insert,update,delete')
     and not has_table_privilege('authenticated', 'public.import_runs', 'select,insert,update,delete'));
@@ -209,7 +209,7 @@ end $$;
 select pg_temp.expect_rejected('re-commit an existing key (retry after success)',
   format($s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', %L::jsonb)$s$,
          jsonb_build_array(pg_temp.r('00000000-0000-0000-0000-00000b2000a2', 'K-NEW', 1, '2026-12-16T13:00:00.000Z'),
-                           pg_temp.r('00000000-0000-0000-0000-00000b2000a2', 'K-1', 10, '2026-12-16T13:00:00.001Z'))), '40001');
+                           pg_temp.r('00000000-0000-0000-0000-00000b2000a2', 'K-1', 10, '2026-12-16T13:00:00.001Z'))), 'HH409');
 do $$ begin
   perform pg_temp.check('all-or-nothing: K-NEW not written when K-1 already existed',
     not exists (select 1 from public.transactions where source_key = 'K-NEW'));
@@ -229,13 +229,13 @@ insert into public.transactions (id, portfolio_id, asset_id, type, date, quantit
 values ('00000000-0000-0000-0000-00000b2000c3', '00000000-0000-0000-0000-00000b2000a1', '00000000-0000-0000-0000-00000b2000f1', 'BUY', '2026-03-02', 4, 1.25, 0, 5, 'GBP', 'legacy');
 select pg_temp.expect_rejected('adoption whose expected values no longer match',
   $s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', '[]'::jsonb,
-     '[{"transaction_id":"00000000-0000-0000-0000-00000b2000c3","source_key":"K-ADOPT","expected":{"portfolio_id":"00000000-0000-0000-0000-00000b2000a1","asset_id":"00000000-0000-0000-0000-00000b2000f1","type":"BUY","date":"2026-03-02","quantity":4,"price":1.26,"fee":0,"cash_value":5}}]'::jsonb)$s$, '40001');
+     '[{"transaction_id":"00000000-0000-0000-0000-00000b2000c3","source_key":"K-ADOPT","expected":{"portfolio_id":"00000000-0000-0000-0000-00000b2000a1","asset_id":"00000000-0000-0000-0000-00000b2000f1","type":"BUY","date":"2026-03-02","quantity":4,"price":1.26,"fee":0,"cash_value":5}}]'::jsonb)$s$, 'HH409');
 select pg_temp.expect_accepted('adoption with matching expected values',
   $s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', '[]'::jsonb,
      '[{"transaction_id":"00000000-0000-0000-0000-00000b2000c3","source_key":"K-ADOPT","expected":{"portfolio_id":"00000000-0000-0000-0000-00000b2000a1","asset_id":"00000000-0000-0000-0000-00000b2000f1","type":"BUY","date":"2026-03-02","quantity":4,"price":1.25,"fee":0,"cash_value":5}}]'::jsonb)$s$);
 select pg_temp.expect_rejected('adopting an already-keyed row',
   $s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', '[]'::jsonb,
-     '[{"transaction_id":"00000000-0000-0000-0000-00000b2000c3","source_key":"K-ADOPT-2","expected":{"portfolio_id":"00000000-0000-0000-0000-00000b2000a1","asset_id":"00000000-0000-0000-0000-00000b2000f1","type":"BUY","date":"2026-03-02","quantity":4,"price":1.25,"fee":0,"cash_value":5}}]'::jsonb)$s$, '40001');
+     '[{"transaction_id":"00000000-0000-0000-0000-00000b2000c3","source_key":"K-ADOPT-2","expected":{"portfolio_id":"00000000-0000-0000-0000-00000b2000a1","asset_id":"00000000-0000-0000-0000-00000b2000f1","type":"BUY","date":"2026-03-02","quantity":4,"price":1.25,"fee":0,"cash_value":5}}]'::jsonb)$s$, 'HH409');
 do $$ begin
   perform pg_temp.check('adoption changed only source_key',
     (select (source_key, quantity, price, fee, cash_value, notes, type) = ('K-ADOPT'::text, 4::numeric, 1.25::numeric, 0::numeric, 5::numeric, 'legacy'::text, 'BUY'::text)
@@ -245,7 +245,7 @@ end $$;
 -- Duplicate picture: the count of identical existing rows must be what the caller saw.
 select pg_temp.expect_rejected('identical row appeared since preview (caller saw 0, now 1)',
   format($s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', %L::jsonb, '[]'::jsonb, '[0]'::jsonb)$s$,
-         jsonb_build_array(pg_temp.r('00000000-0000-0000-0000-00000b2000a2', null, 10, '2026-12-16T15:00:00.000Z'))), '40001');
+         jsonb_build_array(pg_temp.r('00000000-0000-0000-0000-00000b2000a2', null, 10, '2026-12-16T15:00:00.000Z'))), 'HH409');
 -- (a2 already holds K-1 and K-2 and one unkeyed row with these values, so 3 identical rows exist)
 select pg_temp.expect_accepted('identical rows unchanged since preview (caller saw 3, acknowledged)',
   format($s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', %L::jsonb, '[]'::jsonb, '[3]'::jsonb)$s$,

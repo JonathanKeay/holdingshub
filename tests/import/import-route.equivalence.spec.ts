@@ -23,6 +23,7 @@
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { toCsv, type Row } from './importRouteHarness';
+import { warningFingerprint } from '../../src/lib/csvDuplicateWarnings';
 
 type Call = Record<string, unknown>;
 
@@ -119,9 +120,34 @@ function createFake(tables: { portfolios: Row[]; assets: Row[]; asset_aliases: R
   });
 
   const client = {
+    // Batch 5: the confirm writes through ingest_commit. insertError/insertThrows
+    // apply to it exactly as they applied to the former transactions.insert.
+    rpc(fn: string, args: Row) {
+      calls.push({ table: 'rpc', op: fn, args: JSON.parse(JSON.stringify(args)) });
+      if (opts.insertThrows) throw new Error('connection reset');
+      if (opts.insertError) {
+        return Promise.resolve({ data: null, error: { message: 'violates check constraint "x"' } });
+      }
+      const rows = args.p_rows as Row[];
+      return Promise.resolve({
+        data: rows.map((r, i) => ({ id: `inserted-${i}`, portfolio_id: r.portfolio_id, asset_id: r.asset_id, type: r.type, quantity: r.quantity, date: r.date, notes: r.notes })),
+        error: null,
+      });
+    },
     from(table: string) {
       if (table === 'transactions') {
         return {
+          // Batch 5 duplicate check: every existing transaction of the file's
+          // portfolios, page by page (none in these scenarios).
+          select(columns: string) {
+            calls.push({ table, op: 'select', columns });
+            const q: any = {
+              in(column: string, values: unknown[]) { calls.push({ table, op: 'in', column, values: [...values] }); return q; },
+              order(column: string) { calls.push({ table, op: 'order', column }); return q; },
+              range(from: number, to: number) { calls.push({ table, op: 'range', from, to }); return Promise.resolve({ data: [], error: null }); },
+            };
+            return q;
+          },
           insert(rows: Row[]) {
             calls.push({ table, op: 'insert', rows: copy(rows) });
             if (opts.insertThrows) throw new Error('connection reset');
@@ -217,6 +243,11 @@ function request(stage: string | null, csv: string | null, extra: Record<string,
   const fd = new FormData();
   if (csv !== null) fd.append('file', new File([csv], 'import.csv', { type: 'text/csv' }));
   for (const [k, v] of Object.entries(extra)) fd.append(k, v);
+  // Batch 5: a confirm carries its preview's warning fingerprint. These
+  // scenarios have no existing transactions, so it is the no-warning one.
+  if (stage === 'confirm' && csv !== null && !('warningFingerprint' in extra)) {
+    fd.append('warningFingerprint', warningFingerprint(csv, []));
+  }
   const url = stage ? `http://localhost/api/import-transactions?stage=${stage}` : 'http://localhost/api/import-transactions';
   return new Request(url, { method: 'POST', body: fd });
 }

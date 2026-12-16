@@ -27,6 +27,8 @@ export default function ImportPage() {
   // didn't return a currency (see preview.newTickers[].needsManualCurrency).
   const [manualMeta, setManualMeta] = useState<Record<string, { currency: string; name: string }>>({});
   const [unresolvedTickerRows, setUnresolvedTickerRows] = useState<UnresolvedTickerRow[] | null>(null);
+  // Batch 5: the user's "I have reviewed N warnings" tick for this preview.
+  const [warningsAcknowledged, setWarningsAcknowledged] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
 
   type PreviewResponse = {
@@ -47,6 +49,11 @@ export default function ImportPage() {
     // shown so a 21st+ new ticker is never a silent surprise.
     omittedNewTickers?: string[];
     errors?: { row: number; issues: { message?: string; path?: (string|number)[] }[] }[];
+    // Batch 5: possible duplicates (nothing is excluded; confirm needs the
+    // tick when there are any) and the fingerprint confirm must send back.
+    warnings?: { row: number; kind: string; portfolio: string; message: string }[];
+    warningInfo?: { kind: string; rows: number[] }[];
+    warningFingerprint?: string;
   };
 
   type UnresolvedTickerRow = {
@@ -63,6 +70,7 @@ export default function ImportPage() {
     setStatus('Previewing...');
     setUnresolvedTickerRows(null);
     setManualMeta({});
+    setWarningsAcknowledged(false);
     try {
       const form = new FormData();
       form.append('file', file);
@@ -128,6 +136,8 @@ export default function ImportPage() {
       if (Object.keys(manualTickerMetadata).length > 0) {
         form.append('manualTickerMetadata', JSON.stringify(manualTickerMetadata));
       }
+      form.append('warningFingerprint', preview?.warningFingerprint ?? '');
+      if (warningsAcknowledged) form.append('acknowledgeWarnings', 'true');
 
       const resp = await fetch('/api/import-transactions?stage=confirm', { method: 'POST', body: form });
       const body = await resp.json().catch(() => ({ message: 'Invalid JSON response', rawStatus: resp.status }));
@@ -140,6 +150,13 @@ export default function ImportPage() {
           ? `\n${body.missingCurrencyDetails.map((d: { ticker: string; reason: string }) => `${d.ticker}: ${d.reason}`).join('\n')}`
           : '';
         setStatus(`${errMsg}${detail}${debug}${missingDetail}`);
+        // Batch 5: the preview no longer matches the data (or the file); it
+        // must be run again before anything can be confirmed.
+        if (resp.status === 409 && body?.code === 'stale_preview') {
+          setPreview(null);
+          setWarningsAcknowledged(false);
+          return;
+        }
         // All-or-nothing ticker-resolution abort: the file and preview/checkbox
         // state are deliberately left untouched so the user can tick more
         // boxes and retry the exact same CSV without re-selecting it.
@@ -155,6 +172,7 @@ export default function ImportPage() {
       setFile(null);
       setConfirmedTickers({});
       setManualMeta({});
+      setWarningsAcknowledged(false);
       // ensure native input is cleared so selecting a new (or same) file fires onChange
       if (inputRef?.current) inputRef.current.value = '';
     } catch (err: any) {
@@ -165,6 +183,8 @@ export default function ImportPage() {
   };
 
   const previewDone = Boolean(preview);
+  const warningCount = preview?.warnings?.length ?? 0;
+  const confirmBlockedByWarnings = warningCount > 0 && !warningsAcknowledged;
   const hasFile = Boolean(file);
 
   // button classes driven by ui tokens -> visual states: Normal, Hover, Pressed (post-preview), Disabled
@@ -185,7 +205,7 @@ export default function ImportPage() {
     ? postPreviewClasses
     : `${normalClasses} ${normalHover}`;
 
-  const confirmBtnClass = isSubmitting ? disabledClasses : `${normalClasses} ${normalHover}`;
+  const confirmBtnClass = isSubmitting || confirmBlockedByWarnings ? disabledClasses : `${normalClasses} ${normalHover}`;
 
   return (
     <main className="max-w-xl mx-auto p-6">
@@ -202,6 +222,7 @@ export default function ImportPage() {
             const f = e.target.files?.[0] || null;
             setFile(f);
             setPreview(null);
+            setWarningsAcknowledged(false);
             // keep the DOM input value set so user can re-select same file if they clear it explicitly
           }}
           className="sr-only"
@@ -258,7 +279,7 @@ export default function ImportPage() {
           <button
             onClick={handleConfirm}
             className={confirmBtnClass}
-            disabled={isSubmitting}
+            disabled={isSubmitting || confirmBlockedByWarnings}
           >
             {submittingAction === 'confirm' ? 'Importing…' : 'Confirm & Import'}
           </button>
@@ -293,7 +314,36 @@ export default function ImportPage() {
             <li>✅ Valid transactions: {preview.validCount}</li>
             <li>🚫 Invalid rows: {preview.invalidCount}</li>
             <li>📢 New tickers to confirm: {preview.newTickers.length}</li>
+            <li>⚠️ Possible duplicates: {warningCount}</li>
           </ul>
+
+          {warningCount > 0 && (
+            <div className="mt-4 p-3 bg-yellow-50 border border-yellow-200 rounded text-sm">
+              <div className="font-semibold mb-2">
+                Possible duplicates — these rows will still be imported if you confirm:
+              </div>
+              <ul className="list-inside list-disc space-y-1">
+                {preview.warnings!.map((w, i) => (
+                  <li key={`${w.row}-${w.kind}-${i}`}>Row {w.row} ({w.portfolio}): {w.message}</li>
+                ))}
+              </ul>
+              <label className="mt-3 flex items-center gap-2 font-medium">
+                <input
+                  type="checkbox"
+                  checked={warningsAcknowledged}
+                  onChange={(e) => setWarningsAcknowledged(e.target.checked)}
+                />
+                I have reviewed {warningCount} warning{warningCount > 1 ? 's' : ''}
+              </label>
+            </div>
+          )}
+
+          {preview.warningInfo && preview.warningInfo.length > 0 && (
+            <div className="mt-4 text-sm text-foreground/70">
+              For information: identical rows within this file (they will each be imported) —{' '}
+              {preview.warningInfo.map((g) => `rows ${g.rows.join(', ')}`).join('; ')}.
+            </div>
+          )}
 
           {preview.newTickers.length > 0 && (
             <div className="mt-4">

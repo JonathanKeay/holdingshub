@@ -884,7 +884,8 @@ describe('import — C18: a CSV portfolio name must equal one of the user\'s eff
 
   it('the portfolios query reads import_name, scoped to the session user', async () => {
     const { fake } = await run('confirm', [buy('IBKR ISA STK')]);
-    expect(fake.calls).toContainEqual({ table: 'portfolios', op: 'select', columns: 'id, name, base_currency, import_name' });
+    // Batch 5 adds ingest_baseline (for the after-baseline duplicate warning).
+    expect(fake.calls).toContainEqual({ table: 'portfolios', op: 'select', columns: 'id, name, base_currency, import_name, ingest_baseline' });
     expect(fake.calls).toContainEqual({ table: 'portfolios', op: 'eq', column: 'user_id', value: 'user-1' });
   });
 

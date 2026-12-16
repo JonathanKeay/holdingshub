@@ -63,7 +63,7 @@ class FakeDb {
     if (!run || run.user_id !== a.p_user_id || run.status !== 'started') return { data: null, error: { code: '42501', message: 'not an open run' } };
     for (const r of a.p_rows) {
       if (this.t.transactions.some((t) => t.portfolio_id === r.portfolio_id && t.source_key === r.source_key)) {
-        return { data: null, error: { code: '40001', message: 'stale_plan (key already imported)' } };
+        return { data: null, error: { code: 'HH409', message: 'stale_plan (key already imported)' } };
       }
     }
     for (const ad of a.p_adoptions) {
@@ -264,9 +264,9 @@ describe('confirmIngest: executing an approved plan', () => {
   it('a database refusal of the commit fails the run with the database code', async () => {
     const rows = report();
     const plan = await preview(rows);
-    db.rpc = async () => ({ data: null, error: { code: '40001', message: 'ingest_commit: stale_plan (1 key(s) already imported)' } });
+    db.rpc = async () => ({ data: null, error: { code: 'HH409', message: 'ingest_commit: stale_plan (1 key(s) already imported)' } });
     const out = await confirmIngest(confirmArgs(rows, plan.fingerprint));
-    expect(out).toMatchObject({ status: 'failed', code: '40001' });
+    expect(out).toMatchObject({ status: 'failed', code: 'HH409' });
     expect(db.t.transactions).toHaveLength(0);
   });
 });
