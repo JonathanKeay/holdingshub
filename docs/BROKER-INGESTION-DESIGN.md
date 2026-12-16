@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import) not started. |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b next, not started (§16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -204,7 +204,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    6. ACCOUNTING.md amendment: **done** 2026-12-16 (§15).
 
    **The shared foundation is complete (2026-12-16), on DEV only.** Nothing from it is on PROD (§15, production prerequisites).
-2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV).
+2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batches 2b–2e to follow (§16).
 3. **T212 manual import.**
 4. **IBKR + T212 automation on DEV, supervised.** Includes:
    - new T212 keys
@@ -570,4 +570,114 @@ Verification on DEV (2026-12-16):
 
 **Still outstanding:**
 - Held-run resolution remains Essential before unattended PROD operation (§13).
-- Step 2 (IBKR manual import) has not started and needs its own approval.
+- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batch 2a accepted and complete; batch 2b is next and needs its own approval (§16).
+
+## 16. Step 2: native IBKR import
+
+**Plan accepted 2026-12-16**, subject to individual batch approvals:
+- **2a:** the adapter (code only).
+- **2b:** adoption safeguards. Both the database before-and-after check and the planner check.
+- **2c:** server preview and confirm.
+- **2d:** the import page.
+- **2e:** DEV verification.
+
+**Decisions:**
+- Current DEV data for development and initial testing. A separately approved refresh from PROD for the final representative reconciliation.
+- No rounding tolerances. Existing Power Query and accounting behaviour preserved; suspected defects reported separately.
+- The ISA-only report is a test fixture only. It is never accepted as a complete combined report.
+- No baselines without supporting evidence.
+
+**Batch 2a: IBKR adapter (approved 2026-12-16; ACCEPTED AND COMPLETE 2026-12-16, including the documented limitations).**
+- `src/lib/ingest/adapters/ibkr.ts` is a TypeScript port of the v5c workbook.
+- `tools/ibkr-parity/` holds the comparison tools.
+- Acceptance requires parity with the real Excel output.
+
+**Reference evidence** (protected store; account identifiers are never in Git):
+- **2026:** the combined report `3fbff4c1ae8f`, a working copy of the workbook `c2eae1be4cf9` (queries identical to v5c apart from the source folder) and its CSV `bb91b097b99d`.
+- **Edge cases:** synthetic report `c508fc3f8dba`, workbook `6750fba9af69` and CSV `3180e2eda267`. A save with narrow columns was byte-identical.
+
+**2026 result: parity.**
+- All 163 rows are identical to Excel's text in all 10 fields.
+- The order is identical outside ties.
+- The 815 calculated values equal the workbook's stored values exactly.
+- DEV's 104 stored 2026 IBKR rows match Excel's text: 104 of 104. Full-precision values would match only 70.
+
+**2025 result: parity.**
+- **Evidence:** your archived 2025 report `b263e0aaa311`, its workbook `b85dbdf3360a` (queries identical to v5c) and its CSV `c22d6f234de1`.
+- **Comparison:** all 180 rows are identical to Excel's text in all 10 fields. The order is identical outside 15 tie groups. All 54 FXM days are identical.
+- **The OTLY reverse split** (IBKR TRD, ActionID key) has the same split factor and notes as DEV's stored row.
+- **The rename:** three ADR-fee rows are renamed from OTLY.OLD to OTLY, and their notes keep the raw symbol. Two of them are genuinely identical; they stay two rows with one content key, numbered by the planner.
+- **Transfers:** the three ISA_UK incoming transfers (POLB, PLTR, PYPL) are identical to Excel's output.
+- **Against DEV's 180 stored 2025 IBKR rows:**
+  - 177 match exactly on portfolio, date, type, ticker, quantity, price, fee and cash value (split factor for the split)
+  - all 180 notes match
+  - the 3 that differ are the transfers. DEV stores their blank cash value as 0, from before the C15 fix (2026-09-24); today's import stores it as blank. POLB resolves to the existing asset POLB.L through the import's established `.L` suffix matching.
+
+**Carried into batch 2c** (not changed in 2a):
+- Native rows go through the same validation and `buildFinalRows` as the CSV import, so stored values follow today's rules.
+- Historical rows stored under earlier import rules, such as the three transfers above, will not match on every field. They will go to review, never be adopted by guesswork. Batch 2c's adoption dry run must list every such row, and their handling needs a separately approved decision.
+- Whether IBKR reuses one ActionID across both accounts is still unknown: the 2025 split was in one account only. If it happens, the cross-account ID guard stops the run.
+
+**Excel number text (approved 2026-12-16).** Excel's General format, as saved to CSV:
+1. The value is rounded to 15 significant digits.
+2. It is shortened to at most 11 characters, not counting a minus sign.
+3. Exactly half-way values round up, away from zero.
+4. Ordinary notation is used up to 11 integer digits.
+
+The rule is applied only where the evidence proves it:
+- shortening with 0 to 7 integer digits, or up to 3 zeros after the decimal point
+- written in full up to 6 zeros after the decimal point
+
+Everything Excel writes in scientific notation, and everything unproven, stops the report with `IBKR.UnsupportedValue`. The message names:
+- the row and the field
+- the value and the reason
+- the fallback: the Excel workbook and the CSV import
+
+Text.From in split notes is proven only for 0, and for 0.0001 ≤ |n| < 10^15 with at most 15 significant digits.
+
+**Order of tied rows (approved 2026-12-16).**
+- Power Query keeps no fixed order for rows that tie on date/time and portfolio: in 2026, 13 of 31 tied pairs were swapped.
+- The adapter keeps the source report's order. Parity accepts differences only within genuine ties.
+- `tests/ingest/tie-order-accounting.spec.ts` replayed 20,000 cases through the engine. Tied BUYs, or tied SELLs, of one asset leave shares identical, with money figures within one engine rounding unit (0.000001). The planner holds tied SELLs, and a BUY with a SELL at the same time, for review.
+- Adoption never changes existing order.
+
+**Known limitations, to be reviewed if they occur in a genuine broker report** (neither occurs in the 2026 report):
+1. **Scientific notation.**
+   - Excel writes 12-digit and very small numbers in scientific notation with 6 significant digits, and the CSV import reads that text back as a different number (`1.23457E+11` becomes 123,457,000,000).
+   - The native importer refuses such a report.
+2. **Near-zero FX rows.**
+   - A day whose Forex P/L rows cancel except for a floating-point remainder (for example 0.1 + 0.2 − 0.3) is kept by the workbook as a near-zero FXM row (`5.55112E-17`). The CSV import would accept it.
+   - The native importer refuses such a report, and never drops the row silently.
+3. **If either occurs:**
+   - import that report through the Excel workbook and CSV fallback
+   - keep the refusal message and the report's SHA-256 in the evidence store
+   - raise it for review
+
+   No change to the workbook or the CSV import is proposed.
+
+**Batch 2a acceptance record (2026-12-16).** Batch 2a was accepted with these items recorded explicitly:
+1. **Historical transfer discrepancies (pre-C15).**
+   - Three IBKR ISA incoming transfers (ISA_UK, 2025-06-02: POLB stored as asset POLB.L, PLTR, PYPL) are stored on DEV with `cash_value` 0. This is the import behaviour from before C15 (2026-09-24). Today's import, and therefore the native path, stores the blank cash value as blank.
+   - Exact matching is **not** weakened for them.
+   - The historical transactions are **not** altered.
+   - They are **never** re-imported automatically.
+   - In batch 2c they must appear as review items. Their handling needs a separately approved decision. The same applies to any other historical row stored under earlier import rules that the adoption dry run finds.
+2. **FX reconciliation: decision outstanding for batch 2c.**
+   - The design's control "total of daily FXM = Forex P/L total" (§8) is not exactly equal in floating point for IBKR ISA:
+     - 2026: FXM total −10.977466999999999 against Forex P/L total −10.977466999999995
+     - 2025: −276.28389700000025 against −276.28389699999985
+   - IBKR TRD is identical in both years.
+   - The difference comes only from adding in a different order. Batch 2c must decide, for approval, how this control is evaluated. No tolerance may be introduced without that approval.
+3. **Historical order is preserved during adoption.**
+   - Adoption writes only `source_key`. Every other column, including `date` and `created_at`, is unchanged, so the replay order of historical transactions is unchanged.
+   - The adapter's source-report order for tied rows applies only to new rows.
+   - Batch 2b's database before-and-after check enforces that nothing else changes.
+4. **Unsupported numerical cases and the Excel fallback.**
+   - Any value outside the approved number rule stops the whole report with `IBKR.UnsupportedValue`, which names the field, the value, the reason and the fallback. That covers anything Excel writes in scientific notation (12 or more integer digits, very small numbers), unproven shortening, near-zero FX days and unproven Text.From forms.
+   - Nothing from such a report is imported.
+   - The Excel workbook and the HoldingsHub CSV import remain the fallback. The case is recorded for review, as described under "Known limitations" above.
+
+**Next step: batch 2b** (adoption safeguards). It is not started and needs its own approval. It covers:
+- the `ingest_commit` before-and-after full-row check, refusing with HH409 (a DEV migration under the established safeguards)
+- the planner check for rows the `mirror_settle_to_cash` trigger would change
+
