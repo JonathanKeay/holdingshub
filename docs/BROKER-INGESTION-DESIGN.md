@@ -198,7 +198,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    2. Database migration (after approval). **Done on DEV** (`de1f71c`).
    3. Shared pipeline rules (§2, §3, §5–§7), in two parts:
       - 3a, planning rules: **accepted** 2026-12-16 (`src/lib/ingest/plan.ts`).
-      - 3b, commit and run handling: not started.
+      - 3b, commit and run handling: **accepted** 2026-12-16, with one amendment (a deleted transfer row holds the run). Applied on DEV only (`src/lib/ingest/commit.ts`, migration `20261218090000`).
    4. Report storage.
    5. CSV warnings and tick.
    6. ACCOUNTING.md amendment.
@@ -269,7 +269,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | eToro | Development deferred |
 | Database migration | First version trialled on DEV and rolled back. Amended version (per-owner lock, `created_at` required, adoption targets row-locked) approved, applied to DEV only and accepted 2026-12-16 (`de1f71c`). Not on PROD |
 | Batch 1 (shared import function) | Accepted 2026-12-16 (`ce9a280`) |
-| Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b not approved |
+| Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b approved 2026-12-16 as proposed, including a small DEV-only migration amendment, with three additional safeguards (§15). 3b accepted 2026-12-16 subject to one amendment, made: a transfer row deleted before its record is created holds the run for review. The additional database safeguards, fixture changes and repeated-confirm behaviour are approved |
 
 ## 15. Implementation record and outstanding requirements
 
@@ -368,3 +368,86 @@ Verification: 87 planner tests (`tests/ingest/plan.spec.ts`; 76 at first submiss
 - the planner never changing its input
 
 Deliberately broken versions of the safeguards were each caught by a test. The standard test set passes 941 (854 before, plus 87), with the CSV equivalence snapshots unchanged. The type check passes.
+
+**Phase 1, batch 3b: approved scope (2026-12-16).** Recorded here so that it does not depend on session history.
+- **What it is.** The shared commit mechanism and run handling, in a new server-only module, `src/lib/ingest/commit.ts`. It is a library: no route, page, adapter or scheduler calls it yet.
+  - `loadPlanContext` reads what the planner needs for the run's portfolios: transactions, baselines, acknowledgements, keys held in the owner's other portfolios, and the import position. It refuses any portfolio the user does not own.
+  - `confirmIngest` performs a confirm:
+    1. It records the run. The run id is issued at preview and sent back with confirm, so a repeated confirm acts on the same run and never starts a second one.
+    2. It works the plan out again from current data. It refuses, marking the run failed and writing nothing, unless the plan is ready and has exactly the approved fingerprint.
+    3. It gives each row its own `created_at` in plan order (the CSV import's rule: 1 ms apart), then calls `ingest_commit` with the run id.
+    4. It records transfers with the existing `processImportedTransfers`. It then checks by query that every inserted security TIN/TOT has a transfer record: if so the run is complete, otherwise transfers pending.
+  - `resumeTransfers` handles only the transfer records still missing, using the existing `filterAlreadyLinkedTransactionIds`. It never calls `ingest_commit` again.
+  - `importPositions` gives the latest complete-through date, from successful runs only.
+- **Lost responses and abandoned runs, one mechanism.** The run is marked failed only if it is still `started`.
+  - `ingest_commit` locks the run row before anything else. A commit in flight therefore either finishes first, in which case the update then changes nothing, or is refused afterwards with nothing written.
+  - Runs left `started` for more than 10 minutes are marked failed (`abandoned`) at the start of each confirm. No scheduler is needed.
+- **Migration amendment, DEV only** (`20261218090000_ingest_commit_run_binding.sql`). `ingest_commit` records, in the same transaction as the commit, the ids of the security TIN/TOT rows it inserted (`import_runs.transfer_transaction_ids`). Transfers can therefore be resumed from the run record alone, even when the commit's reply was lost.
+- **Out of scope:** broker adapters, UI and routes, report storage, scheduling, notifications, CSV confirm through `ingest_commit`, CSV behaviour, and production.
+- **Additional safeguards set at approval:**
+  - When recovering from a lost database response, the persisted run status is explicitly read back before proceeding. An unchanged conditional update is never taken to mean success.
+  - The run id is bound to the correct owner, report and approved plan, both on confirm and on resume.
+  - Only validated, complete report coverage may advance the successful import position, `nothing_new` runs included.
+- **Acceptance tests:**
+  - **Unit tests, with a fake database:**
+    - status transitions
+    - a fingerprint mismatch refuses
+    - a held or blocked plan refuses
+    - only complete and nothing_new runs move the import position
+  - **DEV database checks** (synthetic owners, nothing left behind):
+    - commit, reply lost, recover: 0 duplicates and the run found committed
+    - the same run id confirmed twice: one insert
+    - two run ids for one plan: the second is refused and nothing is written
+    - a run marked failed while its commit is in flight (two sessions): the outcome is consistent
+    - a failed transfer write, then resume: each transfer recorded exactly once
+    - a crash before transfers, then resume from the run record alone
+    - failed and abandoned runs leave the import position unchanged
+    - the same report twice gives `nothing_new`
+  - **Regression:**
+    - the standard test set
+    - the Batch 2 foundation (56) and concurrency (13) checks
+    - DEV data and accounting results the same before and after
+    - the scratch-copy build
+  - The DB checks run only with approval for that run. Approved 2026-12-16, with verified backup coverage and no persistent test data.
+
+**Phase 1, batch 3b: implementation (2026-12-16), on DEV, accepted with one amendment.**
+
+Decisions made while implementing it, for review:
+- **Two additions to the migration amendment, following the safeguards above:**
+  - `ingest_commit` refuses rows or adoption targets outside the run's `portfolio_ids`. This binds the run at database level.
+  - A new check, `import_runs_success_needs_coverage`, refuses a successful status (committed, transfers pending, complete, nothing new) unless the run has a recorded, consistent covered period, a coverage source and a plan fingerprint.
+  - Both apply only to native runs; the CSV path does not use runs.
+  - The Batch 2 SQL check fixtures were updated so their three test runs name their portfolio and period. The checks themselves are unchanged.
+- **Lock order.** `ingest_commit` always locks the run row first, then the owner. The status update at the end also requires `status = 'started'` (defence in depth).
+- **Recovery protocol.**
+  - Any error or missing reply from `ingest_commit` leads to: started → failed (conditional), then an explicit read of the run.
+  - Only a read showing committed, transfers pending, complete or nothing new carries on to transfers.
+  - If the run cannot be read, the outcome is `unknown` and nothing more is done. A retry with the same run id resolves it later.
+- **Run binding.** The run must match on owner, broker, origin, portfolios, report SHA-256, covered period, coverage source and approved fingerprint. A run id reused with any difference is refused and left untouched. Resume must match on owner, report SHA-256 and fingerprint.
+- **Repeated confirms.**
+  - A run that is still `started` and younger than the timeout returns `in_progress` and is not touched, so a double-click cannot fail the first request's commit.
+  - Finished runs return their stored outcome.
+  - Committed and transfers-pending runs carry on to transfers.
+- **Duplicate re-check.** For each new row, the confirm passes `ingest_commit` the number of stored rows identical on its 8 comparison columns. Any change between reading the data and the commit is refused under the lock.
+- **Import position.** It is the latest complete-through date of complete or nothing_new runs that include the portfolio and pass the same coverage rule, checked again in TypeScript. Committed and transfers-pending runs do not count until they are complete.
+- **Transfer rows deleted before their record is created** (acceptance amendment, 2026-12-16). Such a run is **held for review** (`held`, `transfer_row_deleted`, with a clear message), never completed automatically.
+  - Transfer records are still created for its other rows.
+  - A held run does not advance the import position.
+  - A retry of the run, by confirm or by resume, leaves it held and never commits again.
+  - A new run for any of its portfolios is refused (`portfolio_held`) while the hold stands, so the deleted transaction cannot be silently re-created.
+  - There is no resolution interface in this batch.
+
+Verification on DEV (2026-12-16):
+- **Backup.** `~/holdingshub-evidence/backups/dev-pre-batch3b-*.dump`, SHA-256 recorded. It was restored into a scratch database and compared table by table (identical).
+- **Rollback.** A script restoring the previous function definition is kept in `~/holdingshub-evidence/migrations/batch3b/`.
+- **Unit tests.** 38 tests in `tests/ingest/commit.spec.ts`. Eleven deliberately broken versions of the safeguards were each caught.
+- **DEV database checks.** `tests/db/broker-ingestion-runs.check.ts` passes all 27 checks. They cover every DEV check listed above, plus:
+  - a deleted transfer row: held, no position, no re-creation
+  - the database rules of the amendment
+  - the real BUY/TOT/TIN transfer recording
+  - leaving nothing behind
+- **Run-lock race.** One check covers a run marked failed while its commit is still waiting for the owner lock. A version of `ingest_commit` without the run lock, applied to DEV temporarily, was caught by that check. Even that version stayed safe: its late commit was refused with nothing written. The function was then restored and verified identical.
+- **Batch 2 checks.** The foundation checks (56), concurrency checks (13) and C18 checks pass on the amended function.
+- **Standard test set.** 979 pass (941 before, plus 38). The CSV path and its equivalence snapshots are unchanged. The type check passes, and the scratch-copy build passes with only the existing warnings.
+- **DEV before and after.** Data fingerprints and accounting results are identical before the migration and after all tests. No synthetic users, portfolios or assets remain.
+

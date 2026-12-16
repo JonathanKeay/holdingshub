@@ -252,10 +252,16 @@ select pg_temp.expect_accepted('identical rows unchanged since preview (caller s
          jsonb_build_array(pg_temp.r('00000000-0000-0000-0000-00000b2000a2', null, 10, '2026-12-16T15:00:00.000Z'))));
 
 -- Run record updated in the same transaction; only an open run of this user.
-insert into public.import_runs (id, user_id, broker, origin) values
-  ('00000000-0000-0000-0000-00000b2000e1', '00000000-0000-0000-0000-00000b200001', 'IBKR', 'manual'),
-  ('00000000-0000-0000-0000-00000b2000e2', '00000000-0000-0000-0000-00000b200002', 'IBKR', 'manual'),
-  ('00000000-0000-0000-0000-00000b2000e3', '00000000-0000-0000-0000-00000b200001', 'T212', 'automated');
+-- (Batch 3b: a run names its portfolios and must have a recorded covered
+-- period to reach a successful status; see the 3b checks for both rules.)
+insert into public.import_runs (id, user_id, broker, origin, portfolio_ids,
+                                coverage_from, coverage_to, complete_through, coverage_source, plan_fingerprint) values
+  ('00000000-0000-0000-0000-00000b2000e1', '00000000-0000-0000-0000-00000b200001', 'IBKR', 'manual',
+   '{00000000-0000-0000-0000-00000b2000a2}', '2026-12-01', '2026-12-16', '2026-12-16', 'user_stated', 'fp'),
+  ('00000000-0000-0000-0000-00000b2000e2', '00000000-0000-0000-0000-00000b200002', 'IBKR', 'manual',
+   '{00000000-0000-0000-0000-00000b2000a2}', '2026-12-01', '2026-12-16', '2026-12-16', 'user_stated', 'fp'),
+  ('00000000-0000-0000-0000-00000b2000e3', '00000000-0000-0000-0000-00000b200001', 'T212', 'automated',
+   '{}', '2026-12-01', '2026-12-16', '2026-12-16', 'broker_request', 'fp');
 select pg_temp.expect_rejected('commit against another user''s run',
   format($s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', %L::jsonb, '[]'::jsonb, null, '00000000-0000-0000-0000-00000b2000e2')$s$,
          jsonb_build_array(pg_temp.r('00000000-0000-0000-0000-00000b2000a2', 'K-RUN-X', 1, '2026-12-16T16:00:00.000Z'))), '42501');
