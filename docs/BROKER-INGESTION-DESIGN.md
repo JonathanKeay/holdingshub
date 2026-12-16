@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 in progress. |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import) not started. |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -61,7 +61,7 @@ This document records the agreed design. Each implementation step still needs ex
 
 - **Report rows before the baseline are never inserted automatically.** Nothing is excluded silently.
 - **Adoption also protects the CSV fallback:** rows imported by CSV are adopted later instead of being duplicated.
-- An amendment to `ACCOUNTING.md` will record that `source_key` is non-financial metadata. Transactions otherwise remain immutable apart from notes.
+- `ACCOUNTING.md` (§12, "Source keys", amended 2026-12-16) records that `source_key` is non-financial metadata. Transactions otherwise remain immutable apart from notes.
 
 ## 4. Account identity
 
@@ -200,8 +200,10 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
       - 3a, planning rules: **accepted** 2026-12-16 (`src/lib/ingest/plan.ts`).
       - 3b, commit and run handling: **accepted** 2026-12-16, with one amendment (a deleted transfer row holds the run). Applied on DEV only (`src/lib/ingest/commit.ts`, migration `20261218090000`).
    4. Report storage: **accepted** 2026-12-16 (`src/lib/ingest/reportStore.ts`).
-   5. CSV warnings and tick, with CSV confirm through `ingest_commit`: **approved** 2026-12-16 (scope in §15).
-   6. ACCOUNTING.md amendment.
+   5. CSV warnings and tick, with CSV confirm through `ingest_commit`: **accepted** 2026-12-16 (`d00502f`; scope and record in §15).
+   6. ACCOUNTING.md amendment: **done** 2026-12-16 (§15).
+
+   **The shared foundation is complete (2026-12-16), on DEV only.** Nothing from it is on PROD (§15, production prerequisites).
 2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV).
 3. **T212 manual import.**
 4. **IBKR + T212 automation on DEV, supervised.** Includes:
@@ -274,6 +276,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b approved 2026-12-16 as proposed, including a small DEV-only migration amendment, with three additional safeguards (§15). 3b accepted 2026-12-16 subject to one amendment, made: a transfer row deleted before its record is created holds the run for review. The additional database safeguards, fixture changes and repeated-confirm behaviour are approved. 3b fully accepted 2026-12-16 (`3e7f2de`) |
 | Batch 4 (protected report storage) | Approved and accepted 2026-12-16, subject to confirming that an interrupted save cannot leave a partial report under its permanent name: confirmed by targeted tests, no code change needed. DEV storage-folder creation deferred until the native importer needs it |
 | Batch 5 (CSV duplicate warnings, acknowledgement, confirm through `ingest_commit`) | Approved 2026-12-16 as proposed, including the optional `ingest_commit` amendment re-checking broker IDs under the owner lock, because future automated ingestion could overlap with manual CSV fallback imports. DEV database checks and the migration amendment approved, subject to a verified backup, a rolled-back trial and the established migration safeguards. Scope and conditions in §15. Also approved 2026-12-16, on DEV only: the four deliberate stale-plan refusals in `ingest_commit` use SQLSTATE `HH409` instead of `40001`, because the API layer retries `40001` automatically (§15). Applied to DEV and accepted 2026-12-16; not on PROD |
+| Batch 6 (ACCOUNTING.md amendment) | Approved and completed 2026-12-16 (documentation only). The shared foundation is complete |
 | Resolution of held runs | Recorded 2026-12-16 as an Essential requirement before unattended production operation (§13). Not implemented; needs its own approved batch |
 
 ## 15. Implementation record and outstanding requirements
@@ -548,3 +551,23 @@ Verification on DEV (2026-12-16):
 - **Build.** The scratch-copy build passes with only the existing Supabase/Edge Runtime warnings. Lint reports 12 more `any`-type findings in the import route, from moving existing code into functions in the file's existing style; the build ignores lint, as before.
 - **Recorded lint warnings.** `src/lib/importTransactions.ts` has 29 lint findings: 28 `no-explicit-any` and 1 `prefer-const`. The committed Batch 4 version had 17. The 12 new ones are all `no-explicit-any`, on the helper functions the existing preview and confirm code moved into. `src/app/import/page.tsx` is unchanged at 3, and `src/lib/csvDuplicateWarnings.ts` has none. They are style findings, not defects, and the build is configured to ignore lint (`next.config` `ignoreDuringBuilds`). Tightening them is a possible later clean-up, not part of this batch.
 - **Accepted** 2026-12-16.
+
+**Phase 1, batch 6: ACCOUNTING.md amendment (2026-12-16), documentation only.**
+- `docs/ACCOUNTING.md` §12 gains "Source keys", which records the agreed behaviour:
+  - Source keys are non-financial metadata that no calculation reads.
+  - A key is assigned on import, or to an existing unkeyed row only by verified historical matching (adoption: all financial fields equal, one-to-one, re-checked under lock at commit).
+  - Once assigned, a key cannot be changed or removed (database trigger).
+  - Adoption changes no financial value or accounting result.
+- The status row, the immutability decision (§15 item 3), importer item 6 and the traceability table (§13) refer to it. No existing accounting rule or immutability requirement was changed, and no code, schema or data was changed.
+- **Finding recorded for PROD (read-only check before the first adoption).** The existing `mirror_settle_to_cash` trigger runs on every update of a BUY/SELL row and fills an empty `cash_value`/`cash_ccy` from the settlement values. Adoption is an update, so it would fire on such a row. On DEV no row is in that state (0 of 437 BUY/SELL rows, 2026-12-16), so adoption changes nothing there. The same read-only check must pass on PROD before adoption is used there. If it does not, those rows need a separately approved decision.
+
+**Shared foundation: complete (2026-12-16), on DEV only.** Steps 1.1–1.6 are accepted: `ce9a280`, `de1f71c`, `aba4436`/`ff54ec2`, `3e7f2de`, `2bd2196`, `d00502f` and this amendment.
+
+**Production prerequisites, before any of it reaches PROD** (each needs its own approval):
+1. The migrations `20261217090000`, `20261218090000` and `20261219090000`, applied in order and verified.
+2. The report-storage folder and its backup verification (§8).
+3. The read-only `mirror_settle_to_cash` check above, before the first adoption.
+
+**Still outstanding:**
+- Held-run resolution remains Essential before unattended PROD operation (§13).
+- Step 2 (IBKR manual import) has not started and needs its own approval.
