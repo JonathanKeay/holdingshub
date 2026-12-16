@@ -211,6 +211,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    - Pushover
 5. **PROD rollout.** Each step separately approved; report-storage backup verified first.
 6. **Auto-confirm of fully clean runs.** Separate approval.
+   - Prerequisite (Essential): controlled resolution of held runs (§13) must be in place before any unattended production operation.
 7. **eToro manual import.** Deferred. The shared architecture already accommodates it.
 
 ## 12. Validation evidence
@@ -232,6 +233,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 - everything in §2–§10
 - automated IBKR and T212 retrieval (preview first, auto-confirm last)
 - CSV and Excel fallbacks unchanged
+- **controlled resolution of held runs** (recorded 2026-12-16, not yet implemented). A held run blocks further imports into its portfolios (§15, batch 3b). Before unattended production operation there must be a controlled, recorded way to review and release it, without editing the database by hand.
 
 **Desirable** (separate approval):
 - `transactions.import_run_id`
@@ -269,7 +271,8 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | eToro | Development deferred |
 | Database migration | First version trialled on DEV and rolled back. Amended version (per-owner lock, `created_at` required, adoption targets row-locked) approved, applied to DEV only and accepted 2026-12-16 (`de1f71c`). Not on PROD |
 | Batch 1 (shared import function) | Accepted 2026-12-16 (`ce9a280`) |
-| Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b approved 2026-12-16 as proposed, including a small DEV-only migration amendment, with three additional safeguards (§15). 3b accepted 2026-12-16 subject to one amendment, made: a transfer row deleted before its record is created holds the run for review. The additional database safeguards, fixture changes and repeated-confirm behaviour are approved |
+| Batch 3 split into 3a (planning rules) and 3b (commit and run handling) | Approved 2026-12-16. 3a approved, implemented and accepted 2026-12-16, subject to two confirmations (broker-qualified keys; distinct IDs not held as near matches), both met. 3b approved 2026-12-16 as proposed, including a small DEV-only migration amendment, with three additional safeguards (§15). 3b accepted 2026-12-16 subject to one amendment, made: a transfer row deleted before its record is created holds the run for review. The additional database safeguards, fixture changes and repeated-confirm behaviour are approved. 3b fully accepted 2026-12-16 (`3e7f2de`) |
+| Resolution of held runs | Recorded 2026-12-16 as an Essential requirement before unattended production operation (§13). Not implemented; needs its own approved batch |
 
 ## 15. Implementation record and outstanding requirements
 
