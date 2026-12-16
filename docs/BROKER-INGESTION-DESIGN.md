@@ -101,14 +101,14 @@ This document records the agreed design. Each implementation step still needs ex
 - **Strict all-or-nothing for broker reports.** Every produced row must end in exactly one of these states: already imported, adopted, new, deferred, held for review, or acknowledged. Any rejected or skipped row blocks the whole commit.
   - The CSV path keeps today's behaviour.
 - **One database transaction per commit** through a commit function. Any error rolls back everything:
-  1. Take per-portfolio locks, always in the same order.
+  1. Take the owner's lock (one per owner; amended 2026-12-16, see §15), then row-lock any adoption targets.
   2. Re-check under the lock that:
      - no new key exists yet
      - every adoption target is still unkeyed and unchanged
      - no identical unkeyed row has appeared since the preview
   3. Write the adoptions (`source_key` only), insert the rows, and record the run as committed.
 - **The financial logic stays in TypeScript.** The existing row-building code prepares every row, including `created_at`; the function only writes the prepared rows.
-- **Concurrency covers native and legacy CSV imports.** Every insert into `transactions` takes the same per-portfolio lock, so a CSV import and a native commit for the same portfolio cannot interleave. CSV confirm also re-checks its duplicate warnings (§9). If new warnings appeared since the preview that was acknowledged, it refuses and asks for a fresh preview.
+- **Concurrency covers native and legacy CSV imports.** Every insert into `transactions` takes the same per-owner lock, so a CSV import, a manual entry and a native commit for the same owner cannot interleave. Different owners never wait for each other. CSV confirm also re-checks its duplicate warnings (§9). If new warnings appeared since the preview that was acknowledged, it refuses and asks for a fresh preview.
 - **Commit function security:**
   - it takes the owner's user id
   - it verifies that every target portfolio and every adoption target belongs to that owner
@@ -187,7 +187,7 @@ Replay order is date, then `created_at`, then type priority. Stored dates have n
 | `portfolios.ingest_baseline` | The verified boundary (§3) |
 | `import_runs` | Per-attempt status, period and its evidence source, report path/SHA, counts, reconciliation. The only source for status, gaps, notifications and the import position |
 | `import_acknowledgements` | Persistent "handled manually" decisions. Without it, such rows would block every future report |
-| Commit function + per-portfolio insert lock | Atomicity and concurrency (§6) |
+| Commit function + per-owner insert lock | Atomicity and concurrency (§6) |
 
 Instrument maps become broker-qualified `asset_aliases` rows (data only). A `transactions.import_run_id` column is Desirable, not Essential.
 
@@ -266,3 +266,44 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | DEV refresh from PROD | Preparing a plan is approved; execution is not |
 | eToro | Development deferred |
 | Database migration | To be presented for approval before applying, even on DEV |
+
+## 15. Implementation record and outstanding requirements
+
+**Phase 1, batch 1 (2026-12-16, `ce9a280`).** The CSV import logic moved into `src/lib/importTransactions.ts`. Before-and-after equivalence evidence was accepted.
+
+**Phase 1, batch 2: first DEV trial (2026-12-16), rolled back.** The migration in §10 was applied to local DEV only, tested, and then removed using its rollback script. DEV data, columns and accounting results were verified byte-identical to before.
+
+The tests confirmed:
+- ownership enforcement and permissions
+- source-key uniqueness and write-once behaviour
+- all-or-nothing commits and stale-plan refusals
+- identical date and numeric precision on both write paths (every existing transaction copied, plus edge cases)
+- manual entry under the signed-in user's rights
+- same-portfolio serialisation
+- refusal of a concurrent duplicate key
+
+Two defects were found, so the migration was not kept. The amendments below were approved on 2026-12-16:
+1. **Deadlock exposure on the legacy CSV path.** The CSV import inserts all its rows in one statement, so the per-portfolio insert lock is taken in file order, not sorted order. Two overlapping multi-portfolio CSV imports, or one CSV import overlapping a native commit, can deadlock. Postgres then aborts one of them cleanly, with nothing written, but that import fails where it previously succeeded. Proposed amendment: one lock per owner instead of one per portfolio. Each transaction then takes only one lock, so a deadlock cannot occur.
+2. **The commit function did not apply the `created_at` default.** A row without `created_at` was refused with a not-null error. CSV rows always supply it. Proposed amendment: require `created_at` on every row and refuse with a clear message, because ordering (§7) depends on it.
+
+**Outstanding, for a later approved batch: the CSV preview-to-confirm window.** The insert lock alone does not stop a different write landing between a CSV preview and its confirm. To close the window, CSV confirm should write through the commit function. The commit function then re-checks, under the lock, the duplicate warnings that were acknowledged (§9) and refuses if they have changed. The rows written stay identical. The recorded database call in the equivalence snapshot will change, and that change will be explained when it happens.
+
+**Phase 1, batch 2: amended migration applied to DEV (2026-12-16).** Both approved amendments are in place:
+- one insert lock per owner
+- `created_at` required by the commit function, with a clear error
+
+The commit function also row-locks the transactions it adopts before checking them. This applies the same lock consistently: an edit or delete of an adoption target that is in progress is waited for, then seen, so the commit refuses instead of adopting a changed row.
+
+Updates and deletes do not take the owner lock. They never create transactions, and the commit function locks the specific rows it adopts.
+
+Verification on DEV:
+- data, columns and accounting results are byte-identical before and after
+- 56 single-session checks (`tests/db/broker-ingestion-foundation.check.sql`) pass
+- 13 two-session scenarios (`tests/db/broker-ingestion-concurrency.check.sh`) pass, including:
+  - both former deadlock cases, now completing
+  - different owners not waiting for each other
+  - an adoption refused during an edit or a delete
+- an end-to-end check through the real local API found identical stored values on both write paths
+- the standard test set passes 854
+
+Known limit: a single statement that inserts rows for two different owners could still take two owner locks. No application path does this; the commit function and the CSV import are each scoped to one owner.
