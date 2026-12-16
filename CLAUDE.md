@@ -94,3 +94,4 @@ Scope discipline:
 Reference material:
 - Current Power Query logic (sanitised) and manual procedures: `importers/powerquery/README.md`.
 - Original workbooks, unsanitised definitions, placeholder values and historical evidence: protected DEV evidence store `~/holdingshub-evidence/` (never commit its contents).
+- Agreed design (approved 2026-12-16, with its decisions and safeguards): `docs/BROKER-INGESTION-DESIGN.md`.

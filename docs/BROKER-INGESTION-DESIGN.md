@@ -1,0 +1,268 @@
+# Broker Ingestion — Agreed Design
+
+| | |
+|---|---|
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 in progress. |
+| **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
+| **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
+
+This document records the agreed design. Each implementation step still needs explicit approval. Production changes are separately approved, step by step. Account identifiers, credentials and original reports never appear in this repository.
+
+---
+
+## 1. Principles
+
+- **Broker adapters + one shared pipeline.** An adapter is a faithful TypeScript port of that broker's validated Power Query (IBKR v5c, T212 v4, eToro v1). It produces exactly the same 10-column rows the workbook produces today, plus a **source key** per row. Broker-specific rules (IBKR NetCash, FXM daily aggregation, T212 fee/total checks, eToro statement controls) stay inside the adapter. Shared code stays broker-neutral.
+- **Reuse.** Everything after the adapter reuses the existing import route's logic unchanged:
+  - validation
+  - C3/C4/C15/C17/C18 rules
+  - cash-leg resolution
+  - row building
+  - strictly increasing `created_at`
+  - transfer recording
+- **The accounting engine is not changed.**
+- **Manual and automated imports use the same pipeline.** Automation only adds "retrieve the report on a schedule".
+- **The 10-column CSV import and the Excel Power Query workbooks remain supported fallbacks.**
+- A failed import must never:
+  - silently lose transactions
+  - duplicate entries
+  - advance the successful import position
+  - compromise existing portfolio data
+
+## 2. Duplicate prevention — source keys
+
+- **ID keys** are used where the broker supplies an ID: IBKR TradeID and corporate-action ActionID, T212 `ID`, eToro position ID.
+- **Content keys** are used otherwise. They are the Power Query's existing content keys, built only from fields that do not change between reports:
+  - IBKR cash rows exclude Description.
+  - T212 no-ID rows exclude ISIN.
+  - FXM is keyed by portfolio and date.
+  - Each key carries an occurrence number within the report, so genuine identical transactions ("twins") stay distinct. Twins share a timestamp, and only complete days are imported (§5), so twins never split across reports.
+- **The database enforces uniqueness** with a unique index on `(portfolio_id, source_key)`.
+- **Hard stops:**
+  - the same ID twice in one report
+  - an existing key whose stored values differ (a conflicting broker record)
+  - an ID already stored under a different portfolio (cross-account)
+- **Near-duplicate guard:** a content-keyed row is held for review when the portfolio already has a different-key row with the same date, type, asset and amount.
+
+## 3. Historical transactions without keys
+
+- **Baseline.** Each broker portfolio has an `ingest_baseline`. This is the latest date on which HoldingsHub was **proven equal to the broker** (cash, and holdings where available), with the evidence recorded in the protected evidence store. It is set once at migration and never maintained by hand.
+  - It is not the latest transaction or import date.
+  - Baselines are re-proven on a DEV copy refreshed from PROD before migration (§12).
+- **Two-way comparison** across each report's full period:
+
+  | Outcome | Treatment |
+  |---|---|
+  | Report row matches exactly one existing unkeyed row, with equal counts | **Adopted**: the key is written onto the existing row (only `source_key`, only from empty to a value) |
+  | Report row only, after the baseline | New: imported |
+  | Report row only, on or before the baseline | **Review**: it contradicts the reconciliation and must be investigated |
+  | HoldingsHub row only, within the report period | **Review**: for example the POLB award; acknowledged once |
+  | Ambiguous or near match (e.g. the known T212 summer +1h date shift) | **Review**: never guessed |
+
+- **Report rows before the baseline are never inserted automatically.** Nothing is excluded silently.
+- **Adoption also protects the CSV fallback:** rows imported by CSV are adopted later instead of being duplicated.
+- An amendment to `ACCOUNTING.md` will record that `source_key` is non-financial metadata. Transactions otherwise remain immutable apart from notes.
+
+## 4. Account identity
+
+| Broker | Rule |
+|---|---|
+| IBKR | Every row's AccountAlias must match a portfolio's `broker_account_ref`. An unknown alias is a hard stop. If an expected account is missing from the report, the run needs attention. |
+| T212 automated | Before retrieval, `GET /api/v0/equity/account/summary` (scope "account") must return the `id` stored in `broker_account_ref`. Otherwise it is a hard stop. |
+| T212 manual | The file has no account identifier. You choose the account explicitly, and the cross-account ID guard applies. |
+| eToro (deferred) | USD account guard, plus the same choose-and-guard rule using position IDs. |
+
+**T212 probe (2026-12-16).** One read-only call to the account summary endpoint with the existing History-only ISA key returned **HTTP 403**, which matches the documented "scope missing" response. T212's documentation describes creating and deleting keys, but not editing permissions. New keys with **History + Account data** are approved in principle and will be created in the automation phase. Keys will **not** be restricted to the current public IP unless that IP is shown to be stable.
+
+## 5. Coverage and completeness
+
+**Each run records its covered period and where that evidence came from.**
+
+| Source | Evidence |
+|---|---|
+| T212 automated | The requested `timeFrom`/`timeTo`, confirmed by the export list metadata |
+| T212 manual | The app's file name (`from_YYYY-MM-DD_to_YYYY-MM-DD_…`), otherwise the period you enter. Rows outside it fail the run. |
+| IBKR automated | A small **control Flex query** (Cash Report summary, header/trailer records) retrieved in the same run. It supplies the from date, to date and generation time, plus the reconciliation figures. The proven activity query is unchanged, so the Excel fallback keeps working. |
+| IBKR manual | The plain file has no period metadata. The period you chose in the portal is recorded as "user-stated", and rows must fall inside it. |
+| eToro (deferred) | Statement Start Date, End Date and Date Created |
+
+- **Complete days only.** Rows dated after the complete-through date are **deferred**, never dropped. They return in the next overlapping report.
+- **FXM finality.** In the stored 2026 IBKR report, 2 of 265 Forex P/L rows were reported a day after they occurred. A day's FXM total is therefore imported only once the evidenced period extends at least one business day beyond it.
+  - A later change to a stored FXM total is **held for review and never overwritten**.
+  - No additive FXM adjustment behaviour will be introduced unless its accounting correctness is separately established.
+- **Year boundaries and gaps.**
+  - IBKR automation uses a rolling "Last 365 Calendar Days" period.
+  - T212 windows start 30 days before the last successful complete-through date.
+  - A run whose period starts after the day following the last successful complete-through date is held with a gap notice.
+- **Successful import position.** Derived only from successful runs, so a failed run cannot advance it.
+
+## 6. Import integrity
+
+- **Strict all-or-nothing for broker reports.** Every produced row must end in exactly one of these states: already imported, adopted, new, deferred, held for review, or acknowledged. Any rejected or skipped row blocks the whole commit.
+  - The CSV path keeps today's behaviour.
+- **One database transaction per commit** through a commit function. Any error rolls back everything:
+  1. Take per-portfolio locks, always in the same order.
+  2. Re-check under the lock that:
+     - no new key exists yet
+     - every adoption target is still unkeyed and unchanged
+     - no identical unkeyed row has appeared since the preview
+  3. Write the adoptions (`source_key` only), insert the rows, and record the run as committed.
+- **The financial logic stays in TypeScript.** The existing row-building code prepares every row, including `created_at`; the function only writes the prepared rows.
+- **Concurrency covers native and legacy CSV imports.** Every insert into `transactions` takes the same per-portfolio lock, so a CSV import and a native commit for the same portfolio cannot interleave. CSV confirm also re-checks its duplicate warnings (§9). If new warnings appeared since the preview that was acknowledged, it refuses and asks for a fresh preview.
+- **Commit function security:**
+  - it takes the owner's user id
+  - it verifies that every target portfolio and every adoption target belongs to that owner
+  - it runs with the caller's rights (no privilege elevation) and a fixed `search_path`
+  - it is executable only by the server-side service role
+  - it does not bypass the ownership and RLS boundaries
+- **Transfers** stay a step after commit, as today, because recording a transfer uses the engine's replay.
+  - The run becomes **complete** only when every security TIN/TOT it inserted is verified (by query) to have its transfer record. Otherwise it is **transfers pending**.
+  - A retry resumes only the outstanding rows. It never re-runs the commit, so it cannot duplicate transactions.
+  - The existing unique constraints on `transfers` prevent duplicate transfer records.
+  - Automated runs containing new security transfers are never auto-confirmed.
+- **Retries are idempotent.** A retry after a lost response finds the keys present and imports nothing. A run left "started" past a timeout is marked failed. It has no financial effect, because the commit is atomic.
+- **The preview is re-checked at confirm.** Confirm recomputes the plan and refuses if it differs from the plan you approved.
+- **Automated runs never create new assets.** Such runs are held for you.
+
+## 7. Transaction ordering
+
+Replay order is date, then `created_at`, then type priority. Stored dates have no time part. A late-arriving row therefore sorts last within its day.
+
+- **Safe to append:**
+  - cash-only types (DIV, INT, DEP, WIT, FEE, OTR, FXM)
+  - holdings rows where every same-day row for that portfolio and asset is a BUY
+- **Held for review, never auto-inserted:**
+  - a holdings row (BUY, SELL, TIN, TOT, SPL) where, by the report's broker timestamps, an existing same-day row for the same portfolio and asset comes after it, and the day involves a SELL, TOT or SPL
+  - a holdings row dated on or before an existing TOT of the same asset that already has a recorded transfer parcel
+- The accounting engine is unchanged.
+
+## 8. Report storage, reconciliation and notifications
+
+- **Raw reports** go to protected filesystem storage: owner-only, written once, named by SHA-256, never overwritten.
+  - DEV: the existing evidence store.
+  - PROD: an equivalent protected folder. **Its backup must be verified before production deployment.**
+  - The database stores only the path and SHA-256. Reprocessing re-checks the SHA-256 before parsing.
+- **Reconciliation:**
+  - Row accounting must balance.
+  - Per-type counts and cash totals.
+  - IBKR: total of daily FXM = Forex P/L total.
+  - Read-back after commit.
+  - **IBKR cash:** the control query's ending cash per account against HoldingsHub cash on the same date, to within 1p.
+  - **T212 cash:** the account summary cash against HoldingsHub cash plus the cash effect of exported rows not yet imported. The summary's cash formula is undocumented, so it is proven during supervised runs; until then the check is warning-only.
+  - A mismatch sends a notification and pauses automation for that account.
+- **Notifications:**
+  - Basic **Pushover** messages for: failed run, run held for review, reconciliation mismatch, transfers pending, and job crash (systemd OnFailure).
+  - Messages contain no amounts or account identifiers.
+  - Credentials are kept in an owner-only file.
+  - An in-app banner shows a non-OK latest run or no successful run for 3 days. No dashboard.
+
+## 9. Manual import experience and CSV fallback
+
+- The import page offers **HoldingsHub CSV** (unchanged) or **Broker report**.
+- The broker preview is the same for every broker:
+  - identity
+  - covered period
+  - counts
+  - new rows
+  - review items with reasons
+  - control totals
+  - then the existing new-ticker confirmation
+- Confirm is disabled while review items are open. A review item can be resolved by:
+  - fixing a mapping and re-running
+  - recording "handled manually" (remembered)
+  - for pre-baseline rows, an explicit "import anyway"
+- **CSV duplicate warnings** (preview only; which rows import is unchanged):
+  - rows identical to an existing row
+  - broker IDs in notes (`TID-`, `T212 ID`, `EOF…`, eToro `ID:`) already present in that portfolio
+  - identical rows within the file (information only)
+  - rows for a natively managed portfolio dated after its baseline
+- **When there are warnings, Confirm needs a tick:** "I have reviewed N warnings".
+
+## 10. Database changes (to be presented for approval before applying, even on DEV)
+
+| Change | Why it is the minimum |
+|---|---|
+| `transactions.source_key` + unique index `(portfolio_id, source_key)` | Only a database constraint holds under retries and concurrency |
+| `portfolios.broker_account_ref` | Identity lives in data, never in code. A prefix (`IBKR:`/`T212:`) also identifies the broker |
+| `portfolios.ingest_baseline` | The verified boundary (§3) |
+| `import_runs` | Per-attempt status, period and its evidence source, report path/SHA, counts, reconciliation. The only source for status, gaps, notifications and the import position |
+| `import_acknowledgements` | Persistent "handled manually" decisions. Without it, such rows would block every future report |
+| Commit function + per-portfolio insert lock | Atomicity and concurrency (§6) |
+
+Instrument maps become broker-qualified `asset_aliases` rows (data only). A `transactions.import_run_id` column is Desirable, not Essential.
+
+## 11. Delivery sequence
+
+1. **Foundation** (DEV, synthetic tests only), in small batches:
+   1. Move the import route's core into a shared function with no behaviour change.
+   2. Database migration (after approval).
+   3. Shared pipeline rules (§2, §3, §5–§7).
+   4. Report storage.
+   5. CSV warnings and tick.
+   6. ACCOUNTING.md amendment.
+2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV).
+3. **T212 manual import.**
+4. **IBKR + T212 automation on DEV, supervised.** Includes:
+   - new T212 keys
+   - the IBKR control query and rolling period
+   - reconciliation
+   - Pushover
+5. **PROD rollout.** Each step separately approved; report-storage backup verified first.
+6. **Auto-confirm of fully clean runs.** Separate approval.
+7. **eToro manual import.** Deferred. The shared architecture already accommodates it.
+
+## 12. Validation evidence
+
+- Existing characterisation and financial tests pass unchanged.
+- Route-equivalence snapshots, recorded before any refactor, still match.
+- Adapter parity: identical output to the workbook for the same report.
+- Adoption dry runs: every in-period row adopted or explained.
+- Idempotence: the same report twice gives 0 new rows. Overlapping reports give no duplicates.
+- Failure cases (bad format, unknown type, wrong account, truncated, empty, failed retrieval) write nothing.
+- Portfolio cash, holdings and realised figures are identical before and after adoption.
+- Supervised automation runs.
+- Tests use synthetic fixtures in Git. Real reports are used only from the evidence store.
+- **DEV refresh from PROD:** a separate plan is to be prepared. Its execution needs separate approval. It is a prerequisite for historical migration and reconciliation testing.
+
+## 13. Classification
+
+**Essential:**
+- everything in §2–§10
+- automated IBKR and T212 retrieval (preview first, auto-confirm last)
+- CSV and Excel fallbacks unchanged
+
+**Desirable** (separate approval):
+- `transactions.import_run_id`
+- inserting late rows at their correct position within a day
+- excluding individual CSV rows
+- external notification channels beyond Pushover
+- IBKR TransactionID on cash and transfer rows (needs the workbook changed at the same time)
+- keys for years before the baseline
+- in-app instrument-map editing
+- TypeScript retrieval in place of the proven Python fetchers
+
+**Out of scope:**
+- automated eToro retrieval
+- accounting-engine, cash-leg or transaction-type changes
+- additive FXM adjustments (unless separately established)
+- repairs of known data issues
+- HL ingestion
+- automatic transfer linking
+- edits or deletes through ingestion
+- generic frameworks or configuration screens
+- new infrastructure
+- the privacy housekeeping item
+
+## 14. Decision record (2026-12-16)
+
+| Decision | Outcome |
+|---|---|
+| T212 account-summary probe | Approved and run: HTTP 403 with the current key |
+| T212 Account data permission | Approved in principle. New keys in the automation phase. No IP restriction unless stability is established |
+| IBKR control query + rolling period | Approved in principle. Configuration deferred to the automation phase |
+| Pushover | Approved when the automation phase needs it |
+| Filesystem report storage | Approved, subject to backup verification before PROD |
+| CSV warning acknowledgement tick | Approved |
+| DEV refresh from PROD | Preparing a plan is approved; execution is not |
+| eToro | Development deferred |
+| Database migration | To be presented for approval before applying, even on DEV |
