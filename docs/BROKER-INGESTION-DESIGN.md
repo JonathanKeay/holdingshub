@@ -194,8 +194,8 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 ## 11. Delivery sequence
 
 1. **Foundation** (DEV, synthetic tests only), in small batches:
-   1. Move the import route's core into a shared function with no behaviour change.
-   2. Database migration (after approval).
+   1. Move the import route's core into a shared function with no behaviour change. **Done** (`ce9a280`).
+   2. Database migration (after approval). **Done on DEV** (`de1f71c`).
    3. Shared pipeline rules (§2, §3, §5–§7).
    4. Report storage.
    5. CSV warnings and tick.
@@ -265,7 +265,8 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
 | CSV warning acknowledgement tick | Approved |
 | DEV refresh from PROD | Preparing a plan is approved; execution is not |
 | eToro | Development deferred |
-| Database migration | To be presented for approval before applying, even on DEV |
+| Database migration | First version trialled on DEV and rolled back. Amended version (per-owner lock, `created_at` required, adoption targets row-locked) approved, applied to DEV only and accepted 2026-12-16 (`de1f71c`). Not on PROD |
+| Batch 1 (shared import function) | Accepted 2026-12-16 (`ce9a280`) |
 
 ## 15. Implementation record and outstanding requirements
 
