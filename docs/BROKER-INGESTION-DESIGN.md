@@ -154,7 +154,13 @@ Replay order is date, then `created_at`, then type priority. Stored dates have n
   - Per-type counts and cash totals.
   - IBKR: total of daily FXM = Forex P/L total.
   - Read-back after commit.
-  - **IBKR cash:** the control query's ending cash per account against HoldingsHub cash on the same date, to within 1p.
+  - **IBKR cash:** reconciled per account on a date, using the mixed-currency rule below (agreed 2026-12-17; replaces the earlier "ending cash to within 1p" wording, which does not hold for an account with foreign-currency cash).
+  - **Mixed-currency reconciliation rule (agreed 2026-12-17).** HoldingsHub keeps a broker account's cash as one base-currency (GBP) figure. Foreign-currency movements are converted at the broker's rate on the day, and realised currency gains and losses arrive as FXM rows. Unrealised revaluation of foreign-currency cash is deliberately not recorded (ACCOUNTING.md §8, "Reconciling portfolio cash with a broker statement"). The rule therefore has four parts:
+    1. **Currency balances.** Each currency balance on the broker statement equals the balance rebuilt from the broker's own reported movements, so no movement is missing.
+    2. **Base-currency cash.** HoldingsHub's GBP cash equals, to the penny, the statement's GBP cash plus the statement's GBP cost basis of each foreign-currency balance (IBKR: "Forex Balances", cost basis in base currency).
+    3. **Revaluation, separately.** The statement's base-currency ending cash exceeds the figure in part 2 by exactly the broker's reported unrealised currency gain (or falls short by its loss). This is checked, never compared directly with HoldingsHub cash.
+    4. **Itemised reconciling items, never a tolerance.** Any difference must be traced to specific broker records. Each item is recorded with its amount, calculation method and broker references in the reconciliation evidence. No general tolerance, balancing transaction or adjustment is used. Approving one specific item does not permit unexplained differences of a similar size elsewhere.
+    For a single-currency account this reduces to: statement ending cash equals HoldingsHub cash, to the penny.
   - **T212 cash:** the account summary cash against HoldingsHub cash plus the cash effect of exported rows not yet imported. The summary's cash formula is undocumented, so it is proven during supervised runs; until then the check is warning-only.
   - A mismatch sends a notification and pauses automation for that account.
 - **Notifications:**
@@ -911,3 +917,42 @@ This must be resolved before any unattended (scheduled) ingestion. A manually up
 
 **Observation, not investigated (recorded 2026-12-17).** The migrated ISA exports for 2022–2024 cover the ISA account before the March 2024 migration. That history is not in HoldingsHub's `IBKR ISA STK` portfolio, which starts on 2024-03-18. This is recorded only: there is no investigation, import or change. The 2022 export also contains a forward split (Corporate Action type FS), which the adapter does not support. The 2024 export has the old and new accounts under one alias, which the adapter refuses.
 
+
+**Batch 2e: DEV verification (plan approved in principle 2026-12-17; each checkpoint approved separately).**
+
+*Step 1: baseline reconciliation at 25 September 2026 (read-only; accepted 2026-12-17).* The user supplied the IBKR Activity Statements for both accounts dated 25 September 2026. Account identities and dates were verified against the linked portfolios. Evidence is in the protected store (`reconciliation/baseline-2026-09-25/`), never committed.
+- **IBKR ISA STK:** exact. Ending cash £16,496.71 equals HoldingsHub; there is no foreign-currency cash; all 13 holding quantities are equal. Accrued interest and dividends are not cash and are not compared.
+- **IBKR TRD STK:** all 3 holding quantities are equal. Cash was reconciled under the mixed-currency rule (§8):
+  1. USD rebuilt from the archived 2021–2026 reports is $1,830.990068, equal to the statement. The GBP cost basis of that USD, rebuilt from IBKR's Forex P/L ledger, is £1,361.078314, exactly equal to the statement.
+  2. Statement GBP cash plus the USD cost basis is £1,366.91. HoldingsHub shows £1,366.63.
+  3. The statement's ending cash (£1,388.19) exceeds £1,366.91 by £21.282568. This equals the USD revalued at the statement rate (0.75498) less its cost basis, and IBKR's reported unrealised currency gain (£21.282571, the USD shown to 6 decimals). It is entirely unrealised revaluation.
+  4. The remaining −£0.277262 is fully itemised below. On every other day since 2021, HoldingsHub's cash equals IBKR's GBP cash plus the GBP cost of its USD, to IBKR's 6-decimal rounding (−£0.0000007 in total).
+
+*Approved TRD reconciling items (2026-12-17).* These are six specific, evidenced exceptions. They do not permit unexplained differences of a similar size. Each is an OTLY ADR fee, a USD "Other Fees" cash transaction:
+- **Cause.** IBKR values the fee at the fee-date rate in Cash Transactions (`FXRateToBase`), but in its Forex P/L ledger at a later posting-date rate, implied as `Proceeds ÷ |Quantity|`. HoldingsHub stores the fee as an OTR at the first rate, plus the realised P/L that IBKR calculated on the second rate. This follows the accepted importer and Excel behaviour.
+- **Calculation.** HoldingsHub's GBP effect minus IBKR's cost-basis effect = |USD fee| × (Forex P/L ledger rate − Cash Transactions rate).
+- **References.** Account `IBKR TRD STK`. The sections are Cash Transactions (type Other Fees, symbol OTLY or OTLY.OLD) and Forex P/L (TRANSACTION level, description "OTLY… ADR Fee…"). The sources are the archived Flex reports for the year shown (SHA-256 prefixes: 2022 `2a61c1f3ab4f`, 2023 `3aae8cf99da1`, 2024 `36173d61f3bf`, 2025 `b263e0aaa311`, 2026 `3fbff4c1ae8f`). These sections carry no transaction ID, so each item is identified by date, description and amounts.
+
+  | Fee date | USD fee | Cash Txn rate | Forex P/L posting date, rate | HoldingsHub OTR + FXM | IBKR cost removed | Difference |
+  |---|---|---|---|---|---|---|
+  | 2022-06-09 | −11.00 | 0.83354 | 2022-06-14, 0.800350 | −9.168940 − 0.115668 | −8.919518 | **−0.365090** |
+  | 2023-06-09 | −5.00 | 0.78218 | 2023-06-15, 0.795070 | −3.910900 − 0.078976 | −4.054326 | **+0.064450** |
+  | 2024-06-11 | −2.50 | 0.78353 | 2024-06-13, 0.784930 | −1.958825 + 0.027035 | −1.935290 | **+0.003500** |
+  | 2025-02-19 | −1.58 (net of −1.58, +1.58, −1.58) | 0.78928 | 2025-02-20, 0.794520 | −1.247062 + 0 | −1.255342 | **+0.008280** |
+  | 2025-06-10 | −1.25 | 0.73680 | 2025-06-13, 0.740790 | −0.921000 − 0.003050 | −0.929037 | **+0.004987** |
+  | 2026-06-09 | −1.25 | 0.74535 | 2026-06-11, 0.747440 | −0.931688 − 0.000337 | −0.934637 | **+0.002613** |
+  | **Total** | | | | | | **−0.281261** |
+
+  - **IBKR-side GBP difference.** The statement's GBP cash (£5.827465) is £0.004000 lower than the GBP movements in the archived reports (£5.831465). This is sub-penny, on IBKR's side, and not located; additional annual statements were declined.
+  - **Total.** −0.281261 + 0.004000 − 0.0000007 = −0.277262. With the items above recorded, HoldingsHub equals the statement's GBP cash plus USD cost basis to the penny (£1,366.91).
+  - **Not caused by the parked OTR sign issue.** No day shows a sign inversion. The 2025-02-19 rows mirror IBKR's own −1.58, +1.58, −1.58.
+- **No change.** No accounting rule, historical row, balancing entry or tolerance was introduced (decision 2026-12-17, option A).
+
+*Requirement for automated reconciliation (Essential, recorded 2026-12-17).* Future ADR-fee valuation differences, and any other difference between HoldingsHub's GBP cash and the broker's GBP cash plus foreign-currency cost basis, must be independently identified and explained, item by item, from the broker's records: the Cash Transactions rate against the Forex P/L posting rate for the same fee. They must never be silently ignored or absorbed by a tolerance. An unexplained difference is a reconciliation mismatch (§8). Changing how the importer values fees posted on a later date was recorded as option B (Desirable, not approved); it would need its own approval and a separately approved historical correction.
+
+*Step 2: baselines (approved and applied on DEV, 2026-12-17).*
+- **Backup first.** A full DEV dump was taken (SHA-256 `356c09c9…`, recorded in the protected store). It was restore-verified into a scratch database, since dropped: all 12 public tables were identical to live DEV (row counts and full-content digests). The pg_restore errors concern Supabase platform objects only, as in earlier batches.
+- **Applied.** `portfolios.ingest_baseline = 2026-09-25` for `IBKR ISA STK` and `IBKR TRD STK` only. The update ran in one guarded transaction, with checks before and after: exactly the two IBKR portfolios, none already baselined, and no other column or portfolio changed. A rollback script is kept in the protected store. It is valid only while no import run exists; after any adoption or import, the backup is the rollback.
+- **Verified.** Of the 12 public tables, only `portfolios` changed: the two baseline dates, with every other column of those rows unchanged. The other 5 portfolios are byte-identical. `transactions` (1,792 rows), `transfers`, `assets`, `import_runs` (0) and `import_acknowledgements` (0) are byte-identical. The application's accounting snapshot (all 7 portfolios and the global totals: holdings, cost and cash) is byte-identical to before.
+
+*Not yet done (each needs approval):* historical adoption, new assets (EL, SNDK), transaction imports, duplicate and overlap tests, and PROD.
