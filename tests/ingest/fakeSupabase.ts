@@ -2,8 +2,16 @@
 // (no real database). Extends the batch 3b fake (tests/ingest/commit.spec.ts)
 // with upsert, range filters and generated ids. Its ingest_commit is a
 // faithful-enough simulation; the real one is exercised by tests/db/ checks.
+//
+// URL length (2026-12-17): with urlLimit set, every query is also built on a
+// real postgrest-js builder (never sent), and one whose request URL path is
+// longer than the limit fails as the API does ("URI too long", HTTP 414).
+
+import { PostgrestClient } from '@supabase/postgrest-js';
 
 type Row = Record<string, any>;
+/** A postgrest-js builder, used only for the URL it would send. */
+type Shadow = { url: URL } & Record<string, (...a: unknown[]) => Shadow>;
 export type Err = { code: string; message: string };
 
 export class FakeDb {
@@ -19,6 +27,10 @@ export class FakeDb {
   /** Optional change to the rows ingest_commit stores (to simulate a commit that stored something else). */
   tamper: ((r: Row) => Row) | null = null;
   seq = 0;
+  /** When set, a query whose URL path (as postgrest-js builds it) is longer than this fails with "URI too long". */
+  urlLimit: number | null = null;
+  /** The longest URL path seen while urlLimit was set. */
+  maxUrl = 0;
   id(): string { return `00000000-0000-0000-0000-${String(++this.seq).padStart(12, '0')}`; }
   client(): any {
     return {
@@ -69,26 +81,38 @@ class FakeQuery {
   returning = false;
   rng: [number, number] | null = null;
   mode: 'many' | 'maybe' | 'one' = 'many';
-  constructor(private db: FakeDb, private table: string) {}
-  select() { if (this.op !== 'select') this.returning = true; return this; }
-  insert(p: any) { this.op = 'insert'; this.payload = p; return this; }
-  upsert(p: any, o: any) { this.op = 'upsert'; this.payload = p; this.options = o; return this; }
-  update(p: any) { this.op = 'update'; this.payload = p; return this; }
-  delete() { this.op = 'delete'; return this; }
-  eq(c: string, v: any) { this.filters.push((r) => r[c] === v); return this; }
-  in(c: string, vs: any[]) { this.filters.push((r) => vs.includes(r[c])); return this; }
-  lt(c: string, v: any) { this.filters.push((r) => r[c] < v); return this; }
-  gte(c: string, v: any) { this.filters.push((r) => r[c] >= v); return this; }
-  lte(c: string, v: any) { this.filters.push((r) => r[c] <= v); return this; }
-  not(c: string, _op: 'is', _v: null) { this.filters.push((r) => r[c] != null); return this; }
-  is(c: string, _v: null) { this.filters.push((r) => r[c] == null); return this; }
-  overlaps(c: string, vs: any[]) { this.filters.push((r) => (r[c] ?? []).some((x: any) => vs.includes(x))); return this; }
-  order() { return this; }
-  range(a: number, b: number) { this.rng = [a, b]; return this; }
-  maybeSingle() { this.mode = 'maybe'; return this; }
-  single() { this.mode = 'one'; return this; }
+  /** The same query on a real postgrest-js builder, only to measure its URL (never sent). */
+  private shadow: Shadow | null;
+  constructor(private db: FakeDb, private table: string) {
+    this.shadow = db.urlLimit === null ? null
+      : new PostgrestClient('http://127.0.0.1:54321/rest/v1').from(table) as unknown as Shadow;
+  }
+  private sh(m: string, ...a: unknown[]) { if (this.shadow) this.shadow = this.shadow[m](...a); return this; }
+  select(...a: unknown[]) { if (this.op !== 'select') this.returning = true; return this.sh('select', ...a); }
+  insert(p: any) { this.op = 'insert'; this.payload = p; return this.sh('insert', p); }
+  upsert(p: any, o: any) { this.op = 'upsert'; this.payload = p; this.options = o; return this.sh('upsert', p, o); }
+  update(p: any) { this.op = 'update'; this.payload = p; return this.sh('update', p); }
+  delete() { this.op = 'delete'; return this.sh('delete'); }
+  eq(c: string, v: any) { this.filters.push((r) => r[c] === v); return this.sh('eq', c, v); }
+  in(c: string, vs: any[]) { this.filters.push((r) => vs.includes(r[c])); return this.sh('in', c, vs); }
+  lt(c: string, v: any) { this.filters.push((r) => r[c] < v); return this.sh('lt', c, v); }
+  gte(c: string, v: any) { this.filters.push((r) => r[c] >= v); return this.sh('gte', c, v); }
+  lte(c: string, v: any) { this.filters.push((r) => r[c] <= v); return this.sh('lte', c, v); }
+  not(c: string, op: 'is', v: null) { this.filters.push((r) => r[c] != null); return this.sh('not', c, op, v); }
+  is(c: string, v: null) { this.filters.push((r) => r[c] == null); return this.sh('is', c, v); }
+  overlaps(c: string, vs: any[]) { this.filters.push((r) => (r[c] ?? []).some((x: any) => vs.includes(x))); return this.sh('overlaps', c, vs); }
+  order(...a: unknown[]) { return this.sh('order', ...a); }
+  range(a: number, b: number) { this.rng = [a, b]; return this.sh('range', a, b); }
+  maybeSingle() { this.mode = 'maybe'; return this.sh('maybeSingle'); }
+  single() { this.mode = 'one'; return this.sh('single'); }
   then(res: (v: any) => any, rej?: (e: any) => any) { return this.exec().then(res, rej); }
   private async exec(): Promise<{ data: any; error: Err | null }> {
+    if (this.shadow && this.db.urlLimit !== null) {
+      const u = this.shadow.url;
+      const len = u.pathname.length + u.search.length;
+      if (len > this.db.maxUrl) this.db.maxUrl = len;
+      if (len > this.db.urlLimit) return { data: null, error: { code: '414', message: 'URI too long' } };
+    }
     const err = this.db.fail(this.table, this.op, this.payload);
     if (err) return { data: null, error: err };
     if (this.op !== 'select') this.db.writes.push({ table: this.table, op: this.op });

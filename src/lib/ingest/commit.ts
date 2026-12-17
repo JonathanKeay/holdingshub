@@ -163,9 +163,59 @@ const sameSet = (a: string[], b: string[]) => {
   const x = sortedUnique(a); const y = sortedUnique(b);
   return x.length === y.length && x.every((v, i) => v === y[i]);
 };
-function chunks<T>(xs: T[], n = IN_CHUNK): T[][] {
-  const out: T[][] = [];
-  for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n));
+/**
+ * Budget, in characters, for one in() list as it appears in a request URL.
+ * Each list is sent in the URL's query string (supabase-js). The local API
+ * refuses request lines above about 8,192 characters (measured 2026-12-17:
+ * 8,154 accepted, 8,254 refused as "URI too long"). The budget leaves the
+ * rest for the path, the selected columns, other filters and paging.
+ */
+export const IN_URL_BUDGET = 3000;
+
+/** Characters a text takes once form-encoded into a URL query string (as URLSearchParams does). Encoding is per character, so lengths add up. */
+function urlEncodedLength(s: string): number {
+  return new URLSearchParams([['', s]]).toString().length - 1; // minus the '='
+}
+
+/** One in() value as postgrest-js writes it: quoted when it contains a PostgREST reserved character. */
+function inListValue(v: string): string {
+  return /[,()]/.test(v) ? `"${v}"` : v;
+}
+
+/** The encoded length of a whole `in.(a,b,…)` filter value, exactly as postgrest-js builds and sends it. */
+export function encodedInListLength(values: string[]): number {
+  return urlEncodedLength(`in.(${values.map(inListValue).join(',')})`);
+}
+
+/**
+ * Splits the values of an in() lookup into consecutive batches whose encoded
+ * list stays within IN_URL_BUDGET and has at most IN_CHUNK values. Every
+ * distinct value appears in exactly one batch, in its original order (exact
+ * repeats are dropped first, as postgrest-js would drop them anyway), so
+ * batching can neither omit nor duplicate a row. A value too long to send on
+ * its own is refused, never truncated.
+ */
+export function inChunks(values: string[], budget = IN_URL_BUDGET, maxItems = IN_CHUNK): string[][] {
+  const fixed = urlEncodedLength('in.()');
+  const comma = urlEncodedLength(',');
+  const out: string[][] = [];
+  let cur: string[] = [];
+  let len = fixed;
+  for (const v of [...new Set(values)]) {
+    const add = urlEncodedLength(inListValue(v));
+    if (fixed + add > budget) {
+      throw new IngestError('read_failed', 'A lookup value is too long to send to the database safely; nothing further was read.');
+    }
+    const extra = (cur.length > 0 ? comma : 0) + add;
+    if (cur.length > 0 && (len + extra > budget || cur.length >= maxItems)) {
+      out.push(cur);
+      cur = [];
+      len = fixed;
+    }
+    len += (cur.length > 0 ? comma : 0) + add;
+    cur.push(v);
+  }
+  if (cur.length > 0) out.push(cur);
   return out;
 }
 const outcome = (runId: string, status: RunOutcome['status'], code: string | null, message: string | null): RunOutcome =>
@@ -226,7 +276,7 @@ export async function loadPlanContext(
   const existing = await selectAll<any>(() => sb.from('transactions').select(TX_COLUMNS).in('portfolio_id', pids));
   const totIds = existing.filter((t) => String(t.type).toUpperCase() === 'TOT').map((t) => t.id as string);
   const totWithTransfer = new Set<string>();
-  for (const part of chunks(totIds)) {
+  for (const part of inChunks(totIds)) {
     const { data, error: e } = await sb.from('transfers').select('out_transaction_id').in('out_transaction_id', part);
     if (e) throw new IngestError('read_failed', e.message);
     for (const r of data ?? []) totWithTransfer.add((r as any).out_transaction_id);
@@ -646,7 +696,7 @@ async function readBackProblems(sb: SupabaseClient, run: RunRecord, expected: Ex
   const pids = run.portfolio_ids ?? [];
   const keys = sortedUnique(expected.map((e) => e.source_key));
   const stored: any[] = [];
-  for (const part of chunks(keys)) {
+  for (const part of inChunks(keys)) {
     stored.push(...await selectAll<any>(() => sb.from('transactions').select(TX_COLUMNS)
       .in('portfolio_id', pids).in('source_key', part)));
   }
@@ -685,7 +735,7 @@ async function finishTransfers(sb: SupabaseClient, userId: string, run: RunRecor
     const remaining = filterAlreadyLinkedTransactionIds(ids, await linkedIds(sb, ids));
     if (remaining.length > 0) {
       const rows: InsertedTxnForTransfer[] = [];
-      for (const part of chunks(remaining)) {
+      for (const part of inChunks(remaining)) {
         const { data, error } = await sb.from('transactions')
           .select('id, portfolio_id, asset_id, type, quantity, date, notes').in('id', part);
         if (error) throw new IngestError('read_failed', error.message);
@@ -696,7 +746,7 @@ async function finishTransfers(sb: SupabaseClient, userId: string, run: RunRecor
       }
       const assetIds = sortedUnique(rows.map((r) => r.asset_id).filter(Boolean));
       const tickers: Record<string, string> = {};
-      for (const part of chunks(assetIds)) {
+      for (const part of inChunks(assetIds)) {
         const { data, error } = await sb.from('assets').select('id, ticker').in('id', part);
         if (error) throw new IngestError('read_failed', error.message);
         for (const a of data ?? []) tickers[(a as any).id] = (a as any).ticker;
@@ -713,7 +763,7 @@ async function finishTransfers(sb: SupabaseClient, userId: string, run: RunRecor
 
     // Verify by query: rows that still exist and have no transfer record.
     const stillExisting: string[] = [];
-    for (const part of chunks(ids)) {
+    for (const part of inChunks(ids)) {
       const { data, error } = await sb.from('transactions').select('id').in('id', part);
       if (error) throw new IngestError('read_failed', error.message);
       stillExisting.push(...(data ?? []).map((r: any) => r.id as string));
@@ -748,7 +798,7 @@ async function finishTransfers(sb: SupabaseClient, userId: string, run: RunRecor
 
 async function linkedIds(sb: SupabaseClient, ids: string[]): Promise<string[]> {
   const out: string[] = [];
-  for (const part of chunks(ids)) {
+  for (const part of inChunks(ids)) {
     for (const col of ['out_transaction_id', 'in_transaction_id'] as const) {
       const { data, error } = await sb.from('transfers').select(col).in(col, part);
       if (error) throw new IngestError('read_failed', error.message);

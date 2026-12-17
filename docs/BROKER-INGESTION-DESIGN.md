@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only (§16). |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only; batch 2e: baselines established, and historical adoption (428 keys) accepted and complete on DEV 2026-12-17 (§16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -956,3 +956,41 @@ This must be resolved before any unattended (scheduled) ingestion. A manually up
 - **Verified.** Of the 12 public tables, only `portfolios` changed: the two baseline dates, with every other column of those rows unchanged. The other 5 portfolios are byte-identical. `transactions` (1,792 rows), `transfers`, `assets`, `import_runs` (0) and `import_acknowledgements` (0) are byte-identical. The application's accounting snapshot (all 7 portfolios and the global totals: holdings, cost and cash) is byte-identical to before.
 
 *Not yet done (each needs approval):* historical adoption, new assets (EL, SNDK), transaction imports, duplicate and overlap tests, and PROD.
+
+*Step 3: historical adoption (accepted and complete on DEV 2026-12-17).* The scope was decided as follows:
+- 2021–2023 adoption is deferred (30 TRD rows; no ISA no-activity declaration is made).
+- The Migrated ISA reports are excluded from import: they are the pre-migration account, under the same alias.
+- The target is 428 rows: 2025 (180), R1 (26), 2024 (118) and R2 (104).
+- Every report period is recorded as user-stated (unverified), not broker-verified. R1 covers 2024-12-02 to 2025-01-31, because IBKR would not allow 1 December to be selected.
+- Before the runs, a DEV backup was taken and its restore was tested.
+
+| Run | Report (sha256 prefix) | Stated period | Adopted (ISA / TRD) | Already imported | Result |
+|---|---|---|---|---|---|
+| 4 | 2025 archive `b263e0aaa311` | 2025-01-01 to 2025-12-31 | 180 (135 / 45) | 0 | complete after the fix below, using Finish import with the same run id; read-back 180 |
+| 5 | R1 `94a0a14e351e` | 2024-12-02 to 2025-01-31 | 26 (15 / 11) | 8 | complete on the first attempt; read-back 26 |
+| 6 | 2024 archive `36173d61f3bf` | 2024-01-01 to 2024-12-31 | 118 (76 / 42) | 26 | complete on the first attempt; read-back 118 |
+| 7 | R2 `e7a4b3905ecc` | 2026-01-01 to 2026-09-25 | 104 (79 / 25) | 0 | complete on the first attempt; read-back 104 |
+
+Every run had 0 new, deferred, review or rejected rows and no holds, and its report checks and FX control passed. Each browser preview was checked independently before it was confirmed: a fresh dry run gave an identical plan, the stored report was byte-identical to the archived original, and the database was unchanged since the previous run.
+
+**Final verification (2026-12-17).**
+- Exactly 428 source keys were assigned (ISA 305, TRD 123). No keys existed before. They equal the union of the four confirmed plans, with no overlap, and each key is unique within its portfolio. No portfolio outside IBKR has a key.
+- All 1,792 transactions are present. Compared with the state before adoption, no field other than `source_key` changed on any row.
+- The 30 deferred TRD rows (2021: 2, 2022: 17, 2023: 11) are untouched and unkeyed. They are the only IBKR rows (458 in total) without a key.
+- Only `import_runs` (4 runs, all complete, coverage user-stated and unverified) and the transaction keys changed. No assets, acknowledgements or other tables changed. The baselines are unchanged at 2026-09-25.
+- The application's accounting snapshot (all 7 portfolios and the global totals) is byte-identical to before adoption.
+
+*Still required before genuine new transaction imports (Essential):* a positive account-identity check. The old and current ISA accounts share the alias `2022_ISA`, and Flex reports carry only the alias. The header/trailer sample investigation is approved and awaiting samples. Not done: new assets (EL, SNDK), genuine imports, overlap and duplicate tests, and PROD.
+
+**Run 4 read-back failure and fix (URL length).**
+- Run 4 (the 2025 archive) committed correctly: 180 keys, nothing else changed, accounting identical. Its read-back then failed with "URI too long".
+- Cause: the read-back sent up to 200 source keys in one PostgREST `in()` filter in the request URL. For this run that was 10,068 characters, and the API refuses about 8,192.
+- The run stayed committed and unverified, and did not advance the import position, as designed.
+- Fix: every `in()` lookup in `commit.ts` (seven lookups) is batched by its encoded URL length, at most 3,000 characters and 200 values per batch, instead of by a count of 200. Each distinct value is in exactly one batch, and a value too long to send is refused.
+- Regression tests: `tests/ingest/commit-in-chunks.spec.ts` and `commit-url-length.spec.ts`. The fake database refuses URLs over 8,192 characters, measured on real postgrest-js builders. 11 of the 12 new tests fail against the original code, and 8 deliberate breaks were all caught.
+
+*Recorded for later (Desirable, separate improvement; not part of this fix):* the legacy CSV import's duplicate check (`src/lib/importTransactions.ts`) sends all distinct dates of a file in one `in('date', …)` filter. A very large CSV could exceed the same URL limit. It is unchanged.
+
+*Recorded for later (Desirable, minor UI improvement; observed during run 6, 2026-12-17; not changed):* when Confirm & Import is clicked, the yellow "An earlier IBKR import has not finished … no reply received" box appears briefly until the reply arrives. This is expected: the page records the run id before sending the confirmation (`BrokerReportImport.tsx`, `sendConfirm`), so it can be checked again if the page is closed or the reply is lost. The wording is misleading for a confirmation that is still in progress. A possible improvement is to hide or reword the box while that confirmation is being sent, without changing when the run id is recorded.
+
+*Recorded for later (Desirable, minor UI improvement; requested 2026-12-17; not changed):* the green "Import complete" message should show the numbers adopted, newly imported and skipped (already imported). It should also say more clearly whether the report's dates are broker-verified or only stated by the user.
