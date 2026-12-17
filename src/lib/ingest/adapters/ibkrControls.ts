@@ -24,7 +24,7 @@
 //      and floating-point summation order cannot cause a false failure.
 
 import {
-  detectBlocks, splitLines, numberFromText, IbkrReportError,
+  readIbkrReport, numberFromText, IbkrReportError,
   TRADES_FIELDS, FOREXPL_FIELDS, CASHTXN_FIELDS, TRANSFERS_FIELDS, CORPORATE_ACTIONS_FIELDS,
   type IbkrAccount, type IbkrOutputRow, type SectionType,
 } from './ibkr';
@@ -140,7 +140,7 @@ const FXM_NOTE_RE = /^IBKR realised FX movement \((\d+) events\)$/;
  */
 export function checkIbkrControls(bytes: Uint8Array, accounts: IbkrAccount[], rows: IbkrOutputRow[]): IbkrControls {
   const portfolioOf = new Map(accounts.map((a) => [a.alias, a.portfolio]));
-  const blocks = detectBlocks(splitLines(bytes));
+  const blocks = readIbkrReport(bytes).blocks; // either format, the same reader as the adapter
 
   const emptyLines = (): Record<SectionType, number> =>
     ({ Trades: 0, ForexPL: 0, CashTxn: 0, Transfers: 0, CorporateActions: 0 });

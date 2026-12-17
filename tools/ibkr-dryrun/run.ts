@@ -3,14 +3,20 @@
 //
 // Runs the real preview code (dryRunIbkrImport) through a client that throws
 // on any write, with no report-store write and no run record. Portfolios with
-// no ingest_baseline get the stated end date as a stand-in, so nothing counts
+// no ingest_baseline get the report's end date as a stand-in, so nothing counts
 // as new: every report row must match HoldingsHub or be shown for review.
 // The result has no run id and no fingerprint, so it can never be confirmed.
 //
 // Usage (reports and details stay in the protected evidence store):
-//   npx tsx tools/ibkr-dryrun/run.ts --report <flex.csv> --from YYYY-MM-DD --to YYYY-MM-DD \
-//       --out <details.json> [--accounts <accounts.json>] [--today YYYY-MM-DD] \
+//   npx tsx tools/ibkr-dryrun/run.ts --report <flex.csv> --out <details.json> \
+//       [--accounts <accounts.json>] [--now <ISO instant>] \
 //       [--stand-in-asset TICKER=CCY ...] [--period-note "<text>"]
+//
+// The report must come from the HoldingsHub Export v2 query: its period and
+// accounts are read from the report itself, exactly as the import does
+// (--from/--to/--today are no longer accepted). Original-format (alias-only)
+// archives are refused by the import code; analyse them with the parity tool
+// (tools/ibkr-parity/), which reads the adapter directly.
 //
 //   --accounts: the protected account map; checked against the portfolios'
 //               broker_account_ref (never printed).
@@ -61,8 +67,11 @@ function devConnection(): { url: string; key: string } {
 }
 
 async function main() {
-  const reportPath = arg('report'); const from = arg('from'); const to = arg('to'); const out = arg('out');
-  if (!reportPath || !from || !to || !out) die('--report, --from, --to and --out are required.');
+  const reportPath = arg('report'); const out = arg('out');
+  if (!reportPath || !out) die('--report and --out are required.');
+  if (arg('from') || arg('to') || arg('today')) die('the period comes from the report itself; --from, --to and --today are not accepted.');
+  const now = arg('now') ? new Date(arg('now')!) : new Date();
+  if (Number.isNaN(now.getTime())) die('--now must be an ISO date-time.');
   const standInSpecs = args('stand-in-asset').map((s) => {
     const m = /^([A-Z0-9.\-]+)=([A-Z]{3})$/.exec(s);
     if (!m) die(`--stand-in-asset must be TICKER=CCY, got "${s}".`);
@@ -77,12 +86,10 @@ async function main() {
   process.env.SUPABASE_URL = 'http://placeholder.invalid';
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'placeholder';
   const { createClient } = await import('@supabase/supabase-js');
-  const { DateTime } = await import('luxon');
   const { dryRunIbkrImport, readOnlyClient } = await import('../../src/lib/ingest/ibkrImport');
-  const { parseIbkrFlexReport, splitLines, detectBlocks } = await import('../../src/lib/ingest/adapters/ibkr');
+  const { parseIbkrFlexReport, readIbkrReport } = await import('../../src/lib/ingest/adapters/ibkr');
 
   const ro = readOnlyClient(createClient(conn.url, conn.key, { auth: { persistSession: false } }) as any);
-  const today = arg('today') ?? DateTime.now().setZone('Europe/London').toISODate()!;
 
   // The IBKR portfolios and their owner (exactly one user).
   const { data: refs, error: refErr } = await ro.from('portfolios').select('id, user_id, import_name, name, broker_account_ref').like('broker_account_ref', 'IBKR:%');
@@ -121,7 +128,9 @@ async function main() {
   let unlinkedForAnalysis: string[] = [];
   if (onlyReport) {
     const present = new Set<string>();
-    for (const bl of detectBlocks(splitLines(bytes))) for (const r of bl.rows) present.add(r.fields[0]);
+    const read = readIbkrReport(bytes);
+    if (read.format === 'v2') for (const a of read.accounts) present.add(a.account);
+    else for (const bl of read.blocks) for (const r of bl.rows) present.add(r.fields[0]);
     unlinkedForAnalysis = aliases.filter((a) => !present.has(a));
   }
   const hideRefs = (q: any): any => new Proxy(q, {
@@ -144,7 +153,7 @@ async function main() {
     },
   });
 
-  const result = await dryRunIbkrImport({ supabase: client, userId: users[0] as string, statedPeriod: { from, to }, today, bytes, sha256,
+  const result = await dryRunIbkrImport({ supabase: client, userId: users[0] as string, now, bytes, sha256,
     filename: path.basename(reportPath) });
 
   // Field-by-field detail for every non-exact match and every unmatched row.
@@ -181,8 +190,8 @@ async function main() {
     tool: 'tools/ibkr-dryrun/run.ts',
     ranAt: new Date().toISOString(),
     report: { file: path.basename(reportPath), sha256 },
-    statedPeriod: { from, to, note: arg('period-note') ?? null },
-    today,
+    period: { ...(result.period ?? {}), source: 'report header', note: arg('period-note') ?? null },
+    now: now.toISOString(),
     accountMap: mapCheck,
     accountsTreatedAsUnlinkedForAnalysis: unlinkedForAnalysis.map((a) => aliasOf.get(a)),
     standInAssets: standIns.map((s) => ({ ticker: s.ticker, currency: s.currency, note: 'In memory for this analysis only; not created.' })),
@@ -196,7 +205,7 @@ async function main() {
 
   // ---- on screen: counts and categories only
   const p = (s = '') => console.log(mask(s));
-  p(`report ${sha256.slice(0, 12)}  stated ${from}..${to}${arg('period-note') ? ` (${arg('period-note')})` : ''}  today ${today}`);
+  p(`report ${sha256.slice(0, 12)}  period ${result.period ? `${result.period.from}..${result.period.to} (report header)` : '-'}${arg('period-note') ? ` (${arg('period-note')})` : ''}  now ${now.toISOString()}`);
   p(`mode ${result.mode}  run id ${result.runId ?? 'none'}  fingerprint ${result.fingerprint ?? 'none'}  account map: ${mapCheck}`);
   p(`STATUS ${result.status}${result.stop ? `  ${result.stop.code}: ${result.stop.message}` : ''}`);
   for (const r of result.stop?.rows ?? []) p(`  - ${r.row}: ${r.reason}`);
@@ -206,9 +215,9 @@ async function main() {
   for (const s of result.standInBaselines ?? []) p(`STAND-IN BASELINE (in memory only): ${aliasOf.size ? (result.accounts?.find((a) => a.portfolioId === s.portfolioId)?.portfolio ?? '?') : '?'} = ${s.standIn}`);
   if (result.coverage) {
     const c = result.coverage;
-    p(`coverage: requested ${c.requested.from}..${c.requested.to} (${c.source}); accepted through ${c.acceptedThrough}; verified: ${c.verified ? 'yes' : 'no'}`);
+    p(`coverage: ${c.requested.from}..${c.requested.to} (${c.source}); through ${c.acceptedThrough}; verified: ${c.verified ? 'yes' : 'no'}; generated ${c.report.generated} (${c.report.generatedTimeZone})`);
     for (const a of c.observedActivity) {
-      p(`  observed ${a.portfolio}: ${a.rows} rows, first ${a.firstActivity ?? '-'}, last ${a.lastActivity ?? '-'}${a.noActivity ? ' (no activity: user confirmed)' : ''} (information only)`);
+      p(`  observed ${a.portfolio}: ${a.rows} rows, first ${a.firstActivity ?? '-'}, last ${a.lastActivity ?? '-'}${a.noActivity ? ` (no activity: ${a.noActivity})` : ''} (information only)`);
     }
   }
   for (const a of result.controls?.accounts ?? []) {

@@ -8,7 +8,7 @@ import { mkdtemp, rm, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { FakeDb } from './fakeSupabase';
-import { ISA, TRD, twoAccounts, trade, cash, fx } from './ibkrFixtures';
+import { ISA_NO, TRD_NO, TRD, twoAccountsV2, trade, cash, fx } from './ibkrFixtures';
 
 const force = vi.hoisted(() => ({ wrongPortfolio: false, skipRow: false }));
 vi.mock('@/lib/portfolioNameMatch', async (importOriginal) => {
@@ -58,17 +58,18 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'b2c-guard-'));
   await chmod(root, 0o700);
   db.t.portfolios.push(
-    { id: PISA, user_id: U, name: 'I', import_name: 'IBKR ISA STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${ISA}` },
-    { id: PTRD, user_id: U, name: 'T', import_name: 'IBKR TRD STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${TRD}` });
+    { id: PISA, user_id: U, name: 'I', import_name: 'IBKR ISA STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${ISA_NO}` },
+    { id: PTRD, user_id: U, name: 'T', import_name: 'IBKR TRD STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${TRD_NO}` });
   db.t.assets.push({ id: 'cash', ticker: 'CASH.GBP', currency: 'GBP' }, { id: 'acme', ticker: 'ACME', currency: 'USD' });
 });
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
 async function preview() {
-  const b = twoAccounts({ Trades: [trade()], CashTxn: [cash()], ForexPL: [fx()] },
-    { CashTxn: [cash({ AccountAlias: TRD, Type: 'Broker Interest Received', Symbol: '', Amount: '1', CurrencyPrimary: 'GBP', FXRateToBase: '1' })] });
+  const b = twoAccountsV2({ Trades: [trade()], CashTxn: [cash()], ForexPL: [fx()] },
+    { CashTxn: [cash({ AccountAlias: TRD, Type: 'Broker Interest Received', Symbol: '', Amount: '1', CurrencyPrimary: 'GBP', FXRateToBase: '1' })] },
+    { from: '2026-03-01', to: '2026-03-31' });
   const s = await storeReport(b, { root });
-  return previewIbkrImport({ supabase: db.client(), userId: U, statedPeriod: { from: '2026-03-01', to: '2026-03-31' }, today: '2026-04-02',
+  return previewIbkrImport({ supabase: db.client(), userId: U, now: new Date('2026-04-02T12:00:00Z'),
     report: { bytes: b, sha256: s.sha256 } });
 }
 

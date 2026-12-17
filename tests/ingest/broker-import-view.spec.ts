@@ -10,13 +10,14 @@ import {
 } from '@/lib/ingest/brokerImportView';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { isIbkrSectionHeaderLine } from '@/lib/ingest/adapters/ibkr';
+import { isIbkrSectionHeaderLine, isIbkrV2HeaderLine } from '@/lib/ingest/adapters/ibkr';
 import type { IbkrPreview } from '@/lib/ingest/ibkrImport';
-import { accountSet, trade, cash, fx, xfer, ISA } from './ibkrFixtures';
+import { accountSet, trade, cash, fx, xfer, ISA, v2Lines, ISA_NO } from './ibkrFixtures';
 
 const HH_HEADER = 'portfolio,ticker,transaction_type,date_time,quantity,price,fee,fxrate,cash_value,notes';
 const IBKR_LINES = accountSet({ Trades: [trade()], CashTxn: [cash()], ForexPL: [fx()], Transfers: [xfer()] });
 const IBKR_FIRST = IBKR_LINES[0];
+const V2_FIRST = v2Lines([{ account: ISA_NO, rows: {} }], { from: '2026-01-01', to: '2026-01-31' })[0];
 const ibkr = formatById('ibkr_flex') as BrokerFormat;
 
 const preview = (over: Partial<IbkrPreview> = {}): IbkrPreview => ({
@@ -44,11 +45,18 @@ describe('first-line recognition', () => {
     expect(firstLineOf('a,b\rc')).toBe('a,b');
     expect(firstLineOf('only')).toBe('only');
   });
-  it('recognises an original IBKR Flex report by the adapter\'s own section headers', () => {
+  it('recognises a v2 IBKR report by its header record; an original-format report is recognised but not importable', () => {
+    expect(isIbkrV2HeaderLine(V2_FIRST)).toBe(true);
+    expect(isIbkrV2HeaderLine(`\uFEFF${V2_FIRST}`)).toBe(true);
+    expect(recogniseBrokerReport(V2_FIRST)?.id).toBe('ibkr_flex');
     expect(isIbkrSectionHeaderLine(IBKR_FIRST)).toBe(true);
     expect(isIbkrSectionHeaderLine(`\uFEFF${IBKR_FIRST}`)).toBe(true);
-    expect(recogniseBrokerReport(IBKR_FIRST)?.id).toBe('ibkr_flex');
-    for (const l of [HH_HEADER, '', 'random text', IBKR_LINES[1]]) expect(isIbkrSectionHeaderLine(l)).toBe(false);
+    expect(recogniseBrokerReport(IBKR_FIRST)).toBeNull();
+    for (const l of [HH_HEADER, '', 'random text', IBKR_LINES[1]]) {
+      expect(isIbkrSectionHeaderLine(l)).toBe(false);
+      expect(isIbkrV2HeaderLine(l)).toBe(false);
+    }
+    expect(ibkr.label).toBe('IBKR Flex report (HoldingsHub Export v2)');
   });
   it('never restricts the HoldingsHub CSV: only an advisory, and only for a positively recognised broker report', () => {
     expect(csvAdvisory(null)).toBeNull();
@@ -56,11 +64,23 @@ describe('first-line recognition', () => {
     expect(csvAdvisory('Portfolio,Ticker,Type,Date')).toBeNull(); // any other CSV layout: no comment at all
     expect(csvAdvisory('')).toBeNull();
     expect(csvAdvisory(IBKR_FIRST)).toContain('Previewing it as a HoldingsHub CSV is still possible');
+    // An original-format report: the advisory names v2 and the Excel/CSV fallback, never the native type.
+    expect(csvAdvisory(IBKR_FIRST)).toContain('HoldingsHub Export v2');
+    expect(csvAdvisory(IBKR_FIRST)).toContain('Excel workbook');
+    expect(csvAdvisory(IBKR_FIRST)).not.toContain('choose "IBKR');
+    // A v2 report: the advisory names the IBKR type.
+    expect(csvAdvisory(V2_FIRST)).toContain('choose "IBKR Flex report (HoldingsHub Export v2)"');
+    expect(csvAdvisory(V2_FIRST)).toContain('Previewing it as a HoldingsHub CSV is still possible');
   });
-  it('the IBKR type previews only a file that starts like an IBKR report', () => {
+  it('the IBKR type previews only a file that starts like a v2 IBKR report', () => {
     expect(brokerFileProblem(ibkr, null)).toBeNull();
-    expect(brokerFileProblem(ibkr, IBKR_FIRST)).toBeNull();
+    expect(brokerFileProblem(ibkr, V2_FIRST)).toBeNull();
     expect(brokerFileProblem(ibkr, HH_HEADER)).toContain('choose "HoldingsHub CSV"');
+    // An original-format report cannot be previewed natively: v2, or the Excel/CSV fallback.
+    const original = brokerFileProblem(ibkr, IBKR_FIRST)!;
+    expect(original).toContain('identifies accounts by alias only');
+    expect(original).toContain('HoldingsHub Export v2');
+    expect(original).toContain('Excel workbook and import its output as a HoldingsHub CSV');
   });
 });
 
@@ -108,7 +128,8 @@ describe('the unresolved-confirm record', () => {
     const p = pendingFromPreview('IBKR', preview(), { from: '2025-01-01', to: '2025-12-31' }, conf, 't')!;
     const again = parsePendingRun(JSON.stringify({ ...p, attempts: 3, lastStatus: 'unknown' }))!;
     expect(confirmBody(again)).toEqual(confirmBody(p));
-    expect(confirmBody(p)).toEqual({ sha256: 'a'.repeat(64), from: '2025-01-01', to: '2025-12-31', fingerprint: 'fp-1',
+    // The period is not sent: the server takes it from the stored report.
+    expect(confirmBody(p)).toEqual({ sha256: 'a'.repeat(64), fingerprint: 'fp-1',
       runId: preview().runId, filename: 'report.csv', noActivity: ['p-trd'], acceptStatedCoverage: true });
   });
   it('no record without a run id and fingerprint; malformed records are ignored', () => {
@@ -121,11 +142,12 @@ describe('the unresolved-confirm record', () => {
 
 describe('confirm outcomes', () => {
   const reply = (body: Record<string, unknown>, httpStatus = 200) => ({ httpStatus, body });
-  it('complete and nothing new are final; coverage is described as stated, not verified', () => {
+  it('complete and nothing new are final; coverage is described as the report header\'s period, without claiming more', () => {
     const c = describeConfirmOutcome(reply({ status: 'complete', counts: { new: 59, adopt: 0, already_imported: 104 } }));
     expect(c).toMatchObject({ tone: 'success', resolved: true, retryLabel: null });
     expect(c.lines.join(' ')).toContain('59 new transactions imported');
-    expect(c.lines.join(' ')).toContain('It is not verified');
+    expect(c.lines.join(' ')).toContain('from the period in IBKR\'s report header');
+    expect(c.lines.join(' ')).toContain('does not authenticate the file and is not a financial reconciliation');
     expect(describeConfirmOutcome(reply({ status: 'nothing_new', counts: { new: 0 } })).resolved).toBe(true);
   });
   it('committed and transfers pending are not final: Finish repeats the same run', () => {
@@ -246,12 +268,14 @@ describe('invalidating the preview clears its status message', () => {
   it('the file cleared after a completed import: the result stays shown, the stale status goes', () => {
     expect(invalidatePreview(m, 'file_cleared')).toEqual({ preview: null, status: null, outcome: m.outcome });
   });
-  it('the panel invalidates through this one helper on every file and period change, and never there touches the unresolved-confirm record', () => {
+  it('the panel invalidates through this one helper on every file change, and never there touches the unresolved-confirm record', () => {
     const src = readFileSync(path.join(__dirname, '../../src/app/import/BrokerReportImport.tsx'), 'utf8');
     const fileEffect = src.slice(src.indexOf('// A different file starts again'), src.indexOf('}, [file]);'));
     expect(fileEffect).toContain("invalidate(file ? 'new_file' : 'file_cleared');");
     expect(fileEffect).not.toMatch(/PendingRun|setPending/);
-    expect(src.match(/invalidate\('period_changed'\)/g)).toHaveLength(2);
+    // No period is entered any more (v2: the report states it), so nothing else invalidates.
+    expect(src.match(/invalidate\('period_changed'\)/g)).toBeNull();
+    expect(src).not.toMatch(/type="date"/);
     const helper = src.slice(src.indexOf('const invalidate = '), src.indexOf('// A different file starts again'));
     expect(helper).toContain('setStatus(m.status)');
     expect(helper).not.toMatch(/PendingRun|setPending/);

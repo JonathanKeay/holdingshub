@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only; batch 2e: baselines established, and historical adoption (428 keys) accepted and complete on DEV 2026-12-17 (§16). |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only; batch 2e: baselines established, and historical adoption (428 keys) accepted and complete on DEV 2026-12-17 (§16). The native IBKR import now requires the account-numbered **HoldingsHub Export v2** report: ACCEPTED AND COMPLETE on DEV 2026-12-17 (Steps A–D, S3/S4 tests, browser acceptance; §16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -67,7 +67,7 @@ This document records the agreed design. Each implementation step still needs ex
 
 | Broker | Rule |
 |---|---|
-| IBKR | Every row's AccountAlias must match a portfolio's `broker_account_ref`. An unknown alias is a hard stop. If an expected account is missing from the report, the run needs attention. |
+| IBKR | **Native import: HoldingsHub Export v2 only** (since 2026-12-17). Each account's IBKR account number (in its BOA record and in every row) must equal a portfolio's `broker_account_ref` (`IBKR:U…`). A portfolio linked by anything other than an account number (such as an alias), an unknown or unlinked account (even one with only empty sections), or a linked account the report does not list is a hard stop. The original (alias-only) report is refused natively; it remains for the Excel/CSV fallback and the parity and dry-run tools. |
 | T212 automated | Before retrieval, `GET /api/v0/equity/account/summary` (scope "account") must return the `id` stored in `broker_account_ref`. Otherwise it is a hard stop. |
 | T212 manual | The file has no account identifier. You choose the account explicitly, and the cross-account ID guard applies. |
 | eToro (deferred) | USD account guard, plus the same choose-and-guard rule using position IDs. |
@@ -83,7 +83,7 @@ This document records the agreed design. Each implementation step still needs ex
 | T212 automated | The requested `timeFrom`/`timeTo`, confirmed by the export list metadata |
 | T212 manual | The app's file name (`from_YYYY-MM-DD_to_YYYY-MM-DD_…`), otherwise the period you enter. Rows outside it fail the run. |
 | IBKR automated | A small **control Flex query** (Cash Report summary, header/trailer records) retrieved in the same run. It supplies the from date, to date and generation time, plus the reconciliation figures. The proven activity query is unchanged, so the Excel fallback keeps working. |
-| IBKR manual | The plain file has no period metadata. The period you chose in the portal is recorded as "user-stated", and rows must fall inside it. |
+| IBKR manual | The HoldingsHub Export v2 header (BOF) states the period and the generation time. It is recorded as `report_metadata` (verified) after internal-consistency and completeness checks; nothing is entered by the user, and rows must fall inside it. This is not authentication of the uploaded file and not a financial reconciliation (both separate). Before v2, the user-stated period was recorded as `user_stated`. |
 | eToro (deferred) | Statement Start Date, End Date and Date Created |
 
 - **Complete days only.** Rows dated after the complete-through date are **deferred**, never dropped. They return in the next overlapping report.
@@ -101,7 +101,9 @@ This document records the agreed design. Each implementation step still needs ex
   - A manual report that starts after the verified position, where only earlier stated periods reach its start, is held (`coverage_unverified`). It proceeds only if the user explicitly confirms relying on those stated periods. The confirmation is part of the approved plan and is recorded on the run. Days beyond even the stated coverage are a real gap (`coverage_gap`), which no confirmation bridges.
   - An automated run without broker evidence of its period is refused (`coverage_not_verified`).
   - Transaction dates are never evidence of coverage. Each account's first and last activity in a report is shown and recorded for information only. Accounts can be dormant for months or years; the age of the last transaction, or an empty transaction set, never marks a report incomplete.
-  - **Dormant accounts.** An account with no rows in a manual report is either confirmed by the user as having had no activity in the period (recorded as the user's confirmation, with no warning) or refused as missing its data (`account_missing`). The eventual automated retrieval must establish each account's presence and period from broker evidence, so a dormant account produces no warning and does not block an otherwise valid import.
+  - **Dormant accounts.** In a v2 report IBKR lists every account, an account without activity with five empty sections (count 0). That is broker evidence: recorded as `broker_evidenced`, no warning, no confirmation. A linked account the report does not list is refused (`account_missing`); a user "no activity" confirmation is no longer accepted (`confirmation_not_applicable`). (Before v2, the user confirmed a dormant account.) The eventual automated retrieval must establish each account's presence and period from broker evidence in the same way.
+  - **IBKR's time zone.** The v2 generation time is US Eastern (America/New_York; daylight saving applied by the time-zone database; no summer sample yet, so the summer offset is an assumption). The period's end must be before today in that zone, the report must be generated after the period's last day, and not later than now.
+  - **Overlap guidance (IBKR).** IBKR's period selector blocks weekend dates, and overnight-session trades carry a DateTime before their trade date. Start each report on or before the previous report's end date; the overlap is recognised as already imported.
 
 ## 6. Import integrity
 
@@ -909,7 +911,7 @@ The new database check covers:
   - 2026 (provisional): 104 exact, plus 59 rows newer than DEV.
 - Consequence: the planned transfer acknowledgements (step (c)) are no longer needed for these rows. PROD needs the same correction, separately approved, before its first native import.
 
-**Report completeness risk (Essential before unattended ingestion).** A Flex CSV has no end marker. A report cut cleanly at a line break inside the last section of the last account is indistinguishable from a complete report. Every other truncation tested is refused:
+**Report completeness risk (Essential before unattended ingestion). CLOSED for v2 (2026-12-17):** the HoldingsHub Export v2 report ends with an EOF record and every section with an EOS row count, so every cut is refused (all 286 line-boundary and 16,707 byte-level truncations of the real sample S3). The text below records the original-format risk, which remains for the original format (no longer accepted natively). A Flex CSV has no end marker. A report cut cleanly at a line break inside the last section of the last account is indistinguishable from a complete report. Every other truncation tested is refused:
 - mid-line: `IBKR.TruncatedReport`
 - missing sections: `IBKR.IncompleteSectionSet`
 
@@ -980,7 +982,7 @@ Every run had 0 new, deferred, review or rejected rows and no holds, and its rep
 - Only `import_runs` (4 runs, all complete, coverage user-stated and unverified) and the transaction keys changed. No assets, acknowledgements or other tables changed. The baselines are unchanged at 2026-09-25.
 - The application's accounting snapshot (all 7 portfolios and the global totals) is byte-identical to before adoption.
 
-*Still required before genuine new transaction imports (Essential):* a positive account-identity check. The old and current ISA accounts share the alias `2022_ISA`, and Flex reports carry only the alias. The header/trailer sample investigation is approved and awaiting samples. Not done: new assets (EL, SNDK), genuine imports, overlap and duplicate tests, and PROD.
+*Still required before genuine new transaction imports (Essential):* a positive account-identity check. The old and current ISA accounts share the alias `2022_ISA`, and Flex reports carry only the alias. The header/trailer sample investigation is approved and awaiting samples. *(Addressed in code 2026-12-17 by HoldingsHub Export v2, below; Step D pending.)* Not done: new assets (EL, SNDK), genuine imports, overlap and duplicate tests, and PROD.
 
 **Run 4 read-back failure and fix (URL length).**
 - Run 4 (the 2025 archive) committed correctly: 180 keys, nothing else changed, accounting identical. Its read-back then failed with "URI too long".
@@ -994,3 +996,75 @@ Every run had 0 new, deferred, review or rejected rows and no holds, and its rep
 *Recorded for later (Desirable, minor UI improvement; observed during run 6, 2026-12-17; not changed):* when Confirm & Import is clicked, the yellow "An earlier IBKR import has not finished … no reply received" box appears briefly until the reply arrives. This is expected: the page records the run id before sending the confirmation (`BrokerReportImport.tsx`, `sendConfirm`), so it can be checked again if the page is closed or the reply is lost. The wording is misleading for a confirmation that is still in progress. A possible improvement is to hide or reword the box while that confirmation is being sent, without changing when the run id is recorded.
 
 *Recorded for later (Desirable, minor UI improvement; requested 2026-12-17; not changed):* the green "Import complete" message should show the numbers adopted, newly imported and skipped (already imported). It should also say more clearly whether the report's dates are broker-verified or only stated by the user.
+
+**HoldingsHub Export v2: positive account identity and report-stated coverage (2026-12-17; ACCEPTED AND COMPLETE 2026-12-17 on DEV, including Step D and the browser acceptance).**
+
+*Investigation (read-only).* Samples from a new Flex query "HoldingsHub Export v2" (the five sections of query 1269596, plus header and trailer records; the original query is unchanged). Archived in the protected store: S1 `329d1bbd5cd5` and S2 `5cec8aa6dcfe` (alias display on), S3 `e30c8522c334` (alias display off).
+- Layout: `BOF` (login account, query name, period from/to, generation time `YYYY-MM-DD;HH:MM:SS`), then per account `BOA` / five × (`BOS` code name, header row, rows, `EOS` code count total) / `EOA`, then `EOF`, with no final line break. The first column is `ClientAccountID`.
+- With alias display on, the accounts are aliases, so identity is not positive. With alias display **off** (S3), both account numbers appear in BOA and in all 108 rows, matching the 25 Sep statements. The old ISA account is absent.
+- The BOF period equals the requested period. Every EOS count matched its section. A dormant account is listed as BOA plus five empty sections (count 0).
+- S1 equals R1 (165 of 165 lines; 34 identical records). S2 and S3 equal the December report's October window (20 identical records, keys and order). Source keys carry no account label, so the 428 existing keys are unaffected.
+
+*Decision (user, 2026-12-17).* The native importer requires the positively identified v2 format. The original query and the Excel/CSV fallback are retained.
+
+*Implementation: Steps A–C (approved 2026-12-17 with clarifications; ACCEPTED 2026-12-17).*
+- **A, adapter** (`adapters/ibkr.ts`): a strict v2 reader.
+  - Layout: BOF first; paired BOA/EOA; five sections in fixed order with their codes; the known headers; each EOS count equal to its rows; each row's account equal to its BOA; EOF last, with nothing after it except an optional line break. Anything else is refused whole.
+  - The rows then go through the unchanged transformation, so rows, keys, order and controls are identical to the original format (proven on fixtures and on S1/R1 and S3/S2).
+  - Every listed account must be mapped, including one with only empty sections.
+  - The original-format reader is unchanged.
+  - Plus `adapters/ibkrTime.ts`: IBKR's time zone.
+- **B, service and route** (`ibkrImport.ts`, `api/import-broker`):
+  - The original format is refused (`original_format_not_accepted`, which points to v2 or the Excel/CSV fallback); other files are refused as `not_v2_report`.
+  - Every IBKR `broker_account_ref` must be an account number (`account_ref_not_account_number`), and every linked account must be listed (`account_missing`).
+  - Coverage comes from BOF as `report_metadata` (verified), with its evidence scope and the report's generation details recorded (account numbers shortened).
+  - The end must be before IBKR's today (`period_not_complete`). Generation must be after the last day (`report_generated_too_early`) and not later than now (`report_generated_in_future`).
+  - "No activity" confirmations are refused; from/to are no longer taken from the user.
+  - The same checks run in preview, confirm, acknowledge, asset creation and dry run, so no stage bypasses identity.
+  - Unchanged: the planner, commit, acknowledgements, FX control, FXM finality, the stated-coverage reliance (it still applies to earlier `user_stated` runs) and the accounting engine.
+- **C, import page:**
+  - The "IBKR Flex report (HoldingsHub Export v2)" type recognises the BOF line; an original-format file gets the v2 or Excel/CSV message.
+  - The date inputs and the dormant tick box are removed. The preview shows the report period, the generation time (with time zone), the accounts (shortened numbers) and the evidence scope.
+  - The HoldingsHub CSV import is unchanged.
+- **Dry-run tool:** the period comes from the report (`--from`/`--to`/`--today` refused; `--now` optional). Stand-in assets remain in memory only.
+
+*Verification (2026-12-17).*
+- Standard suite: 1,355 passed, 0 failed (baseline 1,291). 23 existing tests were replaced or renamed for the intended behaviour change: 15 service, 3 page, 4 page helpers, 1 route. 87 were added: 46 adapter v2, 26 service, 6 time zone, 9 page/route.
+- tsc clean. Lint equal to before in all touched files. Scratch build passes (known Supabase/Edge warnings only).
+- 17 deliberate safeguard breaks: all caught.
+- DEV DB check `tests/db/broker-ingestion-ibkr.check.ts` (v2, synthetic account numbers): 35/35, with DEV byte-identical before and after (verified backup `dev-pre-v2-db-check-20261217T194755Z.dump`).
+- Real files (read-only): formats recognised, parity as above, and every truncation of S3 refused.
+- An S3 dry run on current DEV is refused at identity (`account_ref_not_account_number`), as intended while DEV still links by alias.
+
+**Step D: DEV account references (approved and applied 2026-12-17, DEV only).**
+- Verified backup first: `dev-pre-stepD-account-refs-20261217T195236Z.dump` (62 TABLE DATA, 1,792 transactions).
+- One guarded transaction set `IBKR ISA STK` to `IBKR:U…868` and `IBKR TRD STK` to `IBKR:U…190` (from the 25 Sep statements, paired by alias). Each update required exactly one row with the expected old alias.
+- After: only `portfolios` changed, and within it only these two `broker_account_ref` values. Unchanged: 1,792 transactions, the 428 source keys (same checksum), the 4 complete import runs, both baselines (2026-09-25), the other portfolios' links, every other table, and the accounting snapshot (byte-identical).
+- Undo: the rollback script restores the two aliases (protected store, `migrations/stepD-account-refs/`).
+
+**S3 coverage-gap test (read-only dry run, 2026-12-17): PASSED.**
+- Without the EL asset: `needs_assets`, as expected. With an in-memory EL (USD) stand-in: **held**, `coverage_gap` for both portfolios ("complete only through 2026-09-25"). 19 new rows and 1 FXM deferred (`fxm_not_final`); TRD broker-evidenced dormant; controls pass.
+- Nothing written (all tables identical before and after); EL not created.
+
+**S4 historical key-compatibility test (read-only, 2026-12-17): PASSED.**
+- S4 `b739286d0153` (v2, 2026-01-01 to 2026-09-25, generated 2026-12-17 14:53:19 US Eastern) equals R2: 327 of 327 lines after removing the v2 records, and 104 identical records, keys and order. Controls are identical.
+- Dry run on DEV: **ready**. 104 already imported (ISA 79, TRD 25); 0 new, adopted, deferred, review, acknowledged or rejected; no holds. Coverage comes from the report header (`report_metadata`, verified). Identity, completeness and FX controls pass.
+- Database and accounting snapshot identical before and after.
+
+**DEV browser acceptance (preview only, 2026-12-17): PASSED.** The DEV app was run with `npm run dev` only (no price streamer); nothing was confirmed or created.
+- S4: 104 already imported (duplicates), everything else 0.
+- S3: EL offered as a new ticker (not created); TRD shown as dormant, reported by IBKR.
+- R2 under the IBKR type: refused in the page with the v2 / Excel-CSV fallback message (no request sent).
+- HoldingsHub CSV flow unchanged: the 2026 workbook output gave 163 valid rows, 0 invalid, 2 new tickers (EL, SNDK), and 183 duplicate warnings, recomputed and confirmed on 163 rows:
+  - 104 identical to an existing transaction (ISA 79, TRD 25);
+  - 20 with an IBKR trade ID already present, on 20 of those same rows (ISA 15, TRD 5), so 20 rows carry two warnings;
+  - 59 dated after the portfolio's baseline (ISA 51, TRD 8): the rows newer than DEV.
+- The server received only preview requests. Database tables, counts and the accounting snapshot were identical before and after. The report store gained S3 and S4, as preview stores every upload.
+- Observed, not changed: the CSV preview labels warnings with the portfolio's display name, which on DEV includes the full IBKR account number. This predates this work (portfolio names were unchanged by Step D) and belongs to the existing privacy-housekeeping item.
+
+*Outstanding (retained):*
+- PROD needs the same Step D, separately approved.
+- Deferred (Desirable): the CSV advisory wording "original IBKR report" for a v2 file; portfolio display names containing account numbers (privacy housekeeping); the two earlier UI items (pending-confirm box wording, fuller completion message); the EOS second figure as a control; reassessing the automation control query.
+- **Operational validation, summer time (Essential before relying on summer reports).** The US Eastern zone is evidenced only by winter samples (EST, UTC−5). The summer offset (EDT, UTC−4, from 14 March 2027 until 7 November 2027) is an assumption taken from the time-zone database. Check it on the first v2 report generated in that period: compare the header's generation time with the actual time the report was run. Expected: the header shows the US Eastern clock time, 4 hours behind UTC (5 hours behind UK summer time, BST, in the weeks when only one country has changed its clocks). If it differs, stop native IBKR imports until `adapters/ibkrTime.ts` is corrected.
+
+*Recorded (Desirable, deferred):* the EOS second figure (equals sum(Proceeds) for FXTR and sum(Amount) for CTRN in every sample; undocumented) as an extra control; reassessing the separate automation "control query" (§5) now that v2 states its period.

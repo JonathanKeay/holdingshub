@@ -5,17 +5,18 @@
 // src/lib/ingest/ibkrImport.ts, which does all checking. The CSV import route
 // (/api/import-transactions) is separate and unchanged.
 //
-//   POST ?broker=IBKR&stage=preview        multipart: file, from, to
-//   POST ?broker=IBKR&stage=create_assets  JSON: sha256, from, to, confirmedTickers, manualTickerMetadata
-//   POST ?broker=IBKR&stage=acknowledge    JSON: sha256, from, to, fingerprint, items, note
-//   POST ?broker=IBKR&stage=confirm        JSON: sha256, from, to, fingerprint, runId, filename?
+//   POST ?broker=IBKR&stage=preview        multipart: file
+//   POST ?broker=IBKR&stage=create_assets  JSON: sha256, confirmedTickers, manualTickerMetadata
+//   POST ?broker=IBKR&stage=acknowledge    JSON: sha256, fingerprint, items, note
+//   POST ?broker=IBKR&stage=confirm        JSON: sha256, fingerprint, runId, filename?
 //
-// `from`/`to` are the period the report was requested for (user-stated).
+// The report's period comes from the report itself (HoldingsHub Export v2
+// header); any `from`/`to` sent is ignored. Day boundaries are evaluated by
+// the library in IBKR's time zone from the current instant.
 // Requires HOLDINGSHUB_REPORT_STORE (see src/lib/ingest/reportStore.ts).
 
 import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
-import { DateTime } from 'luxon';
 import { getSupabaseServerClient } from '@/lib/supabase-server';
 import { safe } from '@/lib/importTransactions';
 import { storeReport, ReportStoreError } from '@/lib/ingest/reportStore';
@@ -27,9 +28,6 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 const json = (body: unknown, status = 200) => NextResponse.json(safe(body), { status });
-
-/** The upload day, as a UK calendar date. */
-const ukToday = () => DateTime.now().setZone('Europe/London').toISODate() as string;
 
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
 
@@ -50,7 +48,7 @@ export async function POST(req: NextRequest) {
     const { searchParams } = new URL(req.url);
     if (searchParams.get('broker') !== 'IBKR') return json({ message: 'Unsupported broker. Only IBKR reports can be imported here.' }, 400);
     const stage = searchParams.get('stage') ?? '';
-    const today = ukToday();
+    const now = new Date();
 
     if (stage === 'preview') {
       const form = await req.formData();
@@ -65,7 +63,7 @@ export async function POST(req: NextRequest) {
         throw e;
       }
       const out = await previewIbkrImport({
-        supabase, userId, today, statedPeriod: { from: str(form.get('from')), to: str(form.get('to')) },
+        supabase, userId, now,
         confirmations: {
           noActivity: form.getAll('noActivity').map((v) => str(v)).filter(Boolean),
           acceptStatedCoverage: str(form.get('acceptStatedCoverage')) === 'true',
@@ -77,7 +75,7 @@ export async function POST(req: NextRequest) {
 
     const body = await req.json().catch(() => null);
     if (!body || typeof body !== 'object') return json({ message: 'Invalid request body' }, 400);
-    const common = { supabase, userId, today, statedPeriod: { from: str(body.from), to: str(body.to) },
+    const common = { supabase, userId, now,
       // The user's explicit coverage confirmations: sent identically with every stage, as at preview.
       confirmations: {
         noActivity: Array.isArray(body.noActivity) ? body.noActivity.map((v: unknown) => str(v)).filter(Boolean) : [],

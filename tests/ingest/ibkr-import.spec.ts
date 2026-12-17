@@ -1,5 +1,6 @@
-// Native IBKR import — batch 2c (synthetic data, in-memory fake database,
-// temporary report store; no real database, report or network).
+// Native IBKR import — batch 2c; HoldingsHub Export v2 required since
+// 2026-12-17 (synthetic data, in-memory fake database, temporary report
+// store; no real database, report or network).
 // docs/BROKER-INGESTION-DESIGN.md §3–§9, §16.
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -7,7 +8,10 @@ import { mkdtemp, rm, chmod } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { FakeDb } from './fakeSupabase';
-import { ISA, TRD, twoAccounts, bytes, accountSet, trade, cash, fx, xfer, type Rows } from './ibkrFixtures';
+import {
+  ISA, TRD, ISA_NO, TRD_NO, ACCOUNTS_V2, twoAccounts, twoAccountsV2, v2Lines, v2Bytes,
+  trade, cash, fx, xfer, type Rows, type V2Options,
+} from './ibkrFixtures';
 
 const transferMock = vi.hoisted(() => ({ db: null as any, calls: 0 }));
 vi.mock('@/lib/transferImportIntegration', async (importOriginal) => {
@@ -47,7 +51,8 @@ const POTHER = '00000000-0000-0000-0000-0000000000b3';
 const CASH = '00000000-0000-0000-0000-0000000000c1';
 const ACME = '00000000-0000-0000-0000-0000000000c2';
 const PERIOD = { from: '2026-03-01', to: '2026-03-31' };
-const TODAY = '2026-04-02';
+/** Report generated 2026-04-01 09:00 New York time (fixture default); now is 2026-04-02 in New York. */
+const NOW = new Date('2026-04-02T12:00:00Z');
 
 let db: FakeDb;
 let root: string;
@@ -61,8 +66,8 @@ beforeEach(async () => {
   root = await mkdtemp(path.join(os.tmpdir(), 'b2c-store-'));
   await chmod(root, 0o700);
   db.t.portfolios.push(
-    { id: PISA, user_id: U, name: 'IBKR ISA STK (synthetic)', import_name: 'IBKR ISA STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${ISA}` },
-    { id: PTRD, user_id: U, name: 'IBKR TRD STK (synthetic)', import_name: 'IBKR TRD STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${TRD}` },
+    { id: PISA, user_id: U, name: 'IBKR ISA STK (synthetic)', import_name: 'IBKR ISA STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${ISA_NO}` },
+    { id: PTRD, user_id: U, name: 'IBKR TRD STK (synthetic)', import_name: 'IBKR TRD STK', base_currency: 'GBP', ingest_baseline: '2026-02-28', broker_account_ref: `IBKR:${TRD_NO}` },
     { id: POTHER, user_id: U, name: 'Other', import_name: null, base_currency: 'GBP', ingest_baseline: null, broker_account_ref: null });
   db.t.assets.push(
     { id: CASH, ticker: 'CASH.GBP', currency: 'GBP', status: 'active', resolved_ticker: null },
@@ -79,15 +84,16 @@ const TRD_ROWS: Rows = {
   CashTxn: [cash({ AccountAlias: TRD, Type: 'Broker Interest Received', Symbol: '', Amount: '1.5', CurrencyPrimary: 'GBP', FXRateToBase: '1' })],
   ForexPL: [fx({ AccountAlias: TRD, 'RealizedP/L': '-0.4' })],
 };
-const report = (isa: Rows = ISA_ROWS, trd: Rows = TRD_ROWS) => twoAccounts(isa, trd);
+/** The v2 report (account numbers, header and trailer records) for the given period. */
+const report = (isa: Rows = ISA_ROWS, trd: Rows = TRD_ROWS, o: V2Options = PERIOD) => twoAccountsV2(isa, trd, o);
 
 async function preview(b: Uint8Array, over: Partial<Parameters<typeof previewIbkrImport>[0]> = {}): Promise<IbkrPreview> {
   const stored = await storeReport(b, store());
-  return previewIbkrImport({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY,
+  return previewIbkrImport({ supabase: db.client(), userId: U, now: NOW,
     report: { bytes: b, sha256: stored.sha256, filename: 'r.csv' }, ...over });
 }
 function confirm(p: IbkrPreview, over: Partial<Parameters<typeof confirmIbkrImport>[0]> = {}) {
-  return confirmIbkrImport({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY, store: store(),
+  return confirmIbkrImport({ supabase: db.client(), userId: U, now: NOW, store: store(),
     runId: p.runId!, reportSha256: p.report.sha256, approvedFingerprint: p.fingerprint!, ...over });
 }
 const txOf = (pid: string) => db.t.transactions.filter((t) => t.portfolio_id === pid);
@@ -101,11 +107,16 @@ describe('preview and confirm', () => {
     expect(p.status).toBe('ready');
     expect(p.mode).toBe('preview');
     expect(p.runId).toMatch(/^[0-9a-f-]{36}$/);
-    expect(p.accounts!.map((a) => a.portfolio).sort()).toEqual(['IBKR ISA STK', 'IBKR TRD STK']);
-    expect(p.statedPeriod).toEqual(PERIOD);
-    expect(p.coverage).toMatchObject({ requested: PERIOD, source: 'user_stated', verified: false, acceptedThrough: '2026-03-31', reliesOnStatedCoverage: false });
-    expect(p.coverage!.observedActivity.map((a) => [a.portfolio, a.rows, a.firstActivity, a.lastActivity, a.noActivity]).sort()).toEqual([
-      ['IBKR ISA STK', 3, '2026-03-02', '2026-03-05', null], ['IBKR TRD STK', 2, '2026-03-02', '2026-03-05', null]]);
+    expect(p.accounts!.map((a) => [a.portfolio, a.account]).sort()).toEqual([['IBKR ISA STK', 'U…001'], ['IBKR TRD STK', 'U…002']]);
+    expect(p.period).toEqual(PERIOD);
+    expect(p.coverage).toMatchObject({ requested: PERIOD, source: 'report_metadata', verified: true, acceptedThrough: '2026-03-31', reliesOnStatedCoverage: false });
+    expect(p.coverage!.report).toEqual({ format: 'ibkr_flex_v2', queryName: 'HoldingsHub Export v2', generated: '2026-04-01;09:00:00',
+      generatedTimeZone: 'America/New_York', generatedAtUtc: '2026-04-01T13:00:00.000Z', accounts: ['U…001', 'U…002'] });
+    expect(p.coverage!.evidenceScope).toMatch(/does not authenticate the uploaded file and is not a financial reconciliation/);
+    expect(p.coverage!.observedActivity.map((a) => [a.portfolio, a.account, a.rows, a.firstActivity, a.lastActivity, a.noActivity]).sort()).toEqual([
+      ['IBKR ISA STK', 'U…001', 3, '2026-03-02', '2026-03-05', null], ['IBKR TRD STK', 'U…002', 2, '2026-03-02', '2026-03-05', null]]);
+    // No full account number is returned to the page.
+    expect(JSON.stringify(p)).not.toMatch(/U100000[12]/);
     expect(p.plan!.counts.new).toBe(5); // BUY, DIV, FXM (ISA); INT, FXM (TRD)
     expect(db.writes).toEqual([]); // a preview writes no database row
 
@@ -116,15 +127,17 @@ describe('preview and confirm', () => {
     expect(txOf(PTRD)).toHaveLength(2);
     expect(db.t.transactions.every((t) => /^(id|ct):IBKR:/.test(t.source_key))).toBe(true);
     const run = db.run(p.runId!);
-    expect(run.coverage_source).toBe('user_stated');
+    expect(run.coverage_source).toBe('report_metadata');
     expect(run.report_path).toBe(path.join(root, p.report.sha256));
     expect(run.reconciliation.report.controls.accounts).toHaveLength(2);
-    expect(run.reconciliation.report.coverage).toMatchObject({ source: 'user_stated', verified: false, acceptedThrough: '2026-03-31' });
+    expect(run.reconciliation.report.coverage).toMatchObject({ source: 'report_metadata', verified: true, acceptedThrough: '2026-03-31' });
+    expect(run.reconciliation.report.period).toEqual(PERIOD);
+    expect(JSON.stringify(run.reconciliation)).not.toMatch(/U100000[12]/);
     expect(run.reconciliation.expected.rows).toHaveLength(5);
     expect(run.reconciliation.readback).toEqual({ ok: true, rows: 5 });
     expect(await importPositions(db.client(), U, [PISA, PTRD])).toEqual({ [PISA]: '2026-03-31', [PTRD]: '2026-03-31' });
-    // A user-stated end never becomes a verified position.
-    expect(await importPositions(db.client(), U, [PISA, PTRD], { verifiedOnly: true })).toEqual({ [PISA]: null, [PTRD]: null });
+    // The report's own period is broker evidence: it is the verified position.
+    expect(await importPositions(db.client(), U, [PISA, PTRD], { verifiedOnly: true })).toEqual({ [PISA]: '2026-03-31', [PTRD]: '2026-03-31' });
   });
 
   it('imports nothing the second time (same report): every row already imported', async () => {
@@ -138,7 +151,7 @@ describe('preview and confirm', () => {
   });
 
   it('sends the native rows through the same text the workbook would save', () => {
-    const csv = ibkrRowsAsCsv(parseIbkrFlexReport(report(), [{ alias: ISA, portfolio: 'IBKR ISA STK' }, { alias: TRD, portfolio: 'IBKR TRD STK' }]).rows);
+    const csv = ibkrRowsAsCsv(parseIbkrFlexReport(report(), ACCOUNTS_V2).rows);
     expect(csv.split('\r\n')[0]).toBe('portfolio,ticker,transaction_type,date_time,quantity,price,fee,fxrate,cash_value,notes');
     expect(csv).toContain('"ACME | ACME CORP : TID-1001"'.replace(/"/g, '')); // no quoting needed: no comma
   });
@@ -148,25 +161,32 @@ describe('preview and confirm', () => {
 
 describe('reports that are refused whole', () => {
   it('a report missing one linked account (e.g. ISA only)', async () => {
-    const p = await preview(bytes(accountSet(ISA_ROWS)));
+    const p = await preview(v2Bytes(v2Lines([{ account: ISA_NO, rows: ISA_ROWS }], PERIOD)));
     expect(p.status).toBe('stopped');
     expect(p.stop!.code).toBe('account_missing');
     expect(p.stop!.message).toContain('IBKR TRD STK');
     expect(p.runId).toBeNull();
   });
   it('an unknown account', async () => {
-    const p = await preview(twoAccounts(ISA_ROWS, { CashTxn: [cash({ AccountAlias: 'STRANGER' })] }));
+    const p = await preview(v2Bytes(v2Lines([{ account: ISA_NO, rows: ISA_ROWS }, { account: TRD_NO, rows: TRD_ROWS },
+      { account: 'U1999999', rows: { CashTxn: [cash({ AccountAlias: 'U1999999' })] } }], PERIOD)));
     expect(p.stop!.code).toBe('IBKR.UnknownAccount');
   });
   it('no portfolio linked to IBKR', async () => {
     for (const x of db.t.portfolios) x.broker_account_ref = null;
     expect((await preview(report())).stop!.code).toBe('no_ibkr_accounts');
   });
-  it('a stated period that does not end before today, or is malformed', async () => {
-    expect((await preview(report(), { statedPeriod: { from: '2026-03-01', to: TODAY } })).stop!.code).toBe('period_not_complete');
-    expect((await preview(report(), { statedPeriod: { from: '2026-03-31', to: '2026-03-01' } })).stop!.code).toBe('invalid_period');
+  it('a report period that does not end before today in IBKR\'s time zone, or is malformed', async () => {
+    // 2026-04-01 03:30 UTC is already 1 April in the UK but still 31 March in New York.
+    const nyEvening = new Date('2026-04-01T03:30:00Z');
+    const p = await preview(report(ISA_ROWS, TRD_ROWS, { ...PERIOD, generated: '2026-03-31;23:00:00' }), { now: nyEvening });
+    expect(p.stop!.code).toBe('period_not_complete');
+    expect(p.stop!.message).toContain('(2026-03-31)');
+    const lines = v2Lines([{ account: ISA_NO, rows: ISA_ROWS }, { account: TRD_NO, rows: TRD_ROWS }], PERIOD);
+    lines[0] = lines[0].replace('"2026-03-01","2026-03-31"', '"2026-03-31","2026-03-01"');
+    expect((await preview(v2Bytes(lines))).stop!.code).toBe('IBKR.V2InvalidPeriod');
   });
-  it('a row outside the stated period blocks the plan', async () => {
+  it('a row outside the report\'s period blocks the plan', async () => {
     const p = await preview(report({ ...ISA_ROWS, CashTxn: [cash({ 'Date/Time': '2026-02-20' })] }));
     expect(p.status).toBe('blocked');
     expect(p.plan!.rows.some((r) => r.reason === 'outside_period')).toBe(true);
@@ -181,15 +201,113 @@ describe('reports that are refused whole', () => {
     expect((await preview(report())).stop!.code).toBe('rows_not_valid');
   });
   it('a truncated or empty report', async () => {
-    const b = report();
-    expect((await preview(b.subarray(0, b.length - 3))).stop!.code).toBe('IBKR.TruncatedReport');
-    const p2 = await previewIbkrImport({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY,
+    const lines = v2Lines([{ account: ISA_NO, rows: ISA_ROWS }, { account: TRD_NO, rows: TRD_ROWS }], PERIOD);
+    expect((await preview(v2Bytes(lines.slice(0, -1)))).stop!.code).toBe('IBKR.TruncatedReport');
+    const p2 = await previewIbkrImport({ supabase: db.client(), userId: U, now: NOW,
       report: { bytes: new Uint8Array(0), sha256: 'e'.repeat(64) } });
-    expect(p2.stop!.code).toBe('IBKR.EmptyReport');
+    expect(p2.stop!.code).toBe('not_v2_report');
   });
   it('a report-control failure (unexpected Forex P/L level)', async () => {
     const p = await preview(report({ ...ISA_ROWS, ForexPL: [fx({ LevelOfDetail: 'SUMMARY' })] }));
     expect(p.stop!.code).toBe('IBKR.ControlFailed');
+  });
+});
+
+// ------------------------------------------------------------ positive account identity (v2 only)
+
+describe('positive account identity: only account-numbered v2 reports', () => {
+  it('an original-format report (aliases only) is refused, pointing to v2 or the Excel/CSV fallback', async () => {
+    const p = await preview(twoAccounts(ISA_ROWS, TRD_ROWS));
+    expect(p.status).toBe('stopped');
+    expect(p.stop!.code).toBe('original_format_not_accepted');
+    expect(p.stop!.message).toMatch(/HoldingsHub Export v2/);
+    expect(p.stop!.message).toMatch(/Excel workbook and import its output as a HoldingsHub CSV/);
+    expect(db.writes).toEqual([]);
+  });
+
+  it('an original-format report is refused even when the links are aliases (the pre-v2 state)', async () => {
+    db.t.portfolios.find((x) => x.id === PISA)!.broker_account_ref = `IBKR:${ISA}`;
+    db.t.portfolios.find((x) => x.id === PTRD)!.broker_account_ref = `IBKR:${TRD}`;
+    expect((await preview(twoAccounts(ISA_ROWS, TRD_ROWS))).stop!.code).toBe('original_format_not_accepted');
+    // Including one whose second account has only empty sections.
+    expect((await preview(twoAccounts(ISA_ROWS, {}))).stop!.code).toBe('original_format_not_accepted');
+  });
+
+  it('a portfolio linked by alias stops every v2 report: an alias never identifies an account', async () => {
+    db.t.portfolios.find((x) => x.id === PISA)!.broker_account_ref = `IBKR:${ISA}`;
+    db.t.portfolios.find((x) => x.id === PTRD)!.broker_account_ref = `IBKR:${TRD}`;
+    // A v2 report with alias display on (aliases in the account records), with rows or only empty sections.
+    const aliasV2 = (trd: Rows) => v2Bytes(v2Lines([{ account: ISA, rows: ISA_ROWS }, { account: TRD, rows: trd }], PERIOD)
+      .map((l) => l.replace(/^"U1000001",/, `"${ISA}",`).replace(/^"U1000002",/, `"${TRD}",`)));
+    for (const b of [aliasV2(TRD_ROWS), aliasV2({}), report()]) {
+      const p = await preview(b);
+      expect(p.stop!.code).toBe('account_ref_not_account_number');
+    }
+    // One alias link is enough to stop.
+    db.t.portfolios.find((x) => x.id === PISA)!.broker_account_ref = `IBKR:${ISA_NO}`;
+    expect((await preview(report())).stop!.code).toBe('account_ref_not_account_number');
+    expect(db.writes).toEqual([]);
+  });
+
+  it('an alias-display v2 report is refused against account-number links', async () => {
+    const aliasV2 = v2Bytes(v2Lines([{ account: ISA, rows: {} }, { account: TRD, rows: {} }], PERIOD));
+    expect((await preview(aliasV2)).stop!.code).toBe('IBKR.UnknownAccount');
+  });
+
+  it('an unknown account listed with only empty sections is refused, never skipped', async () => {
+    const p = await preview(v2Bytes(v2Lines([{ account: ISA_NO, rows: ISA_ROWS }, { account: TRD_NO, rows: TRD_ROWS },
+      { account: 'U1999999', rows: {} }], PERIOD)));
+    expect(p.stop!.code).toBe('IBKR.UnknownAccount');
+  });
+
+  it('a file that is neither format is refused as not a v2 report', async () => {
+    expect((await preview(Buffer.from('portfolio,ticker,transaction_type\n'))).stop!.code).toBe('not_v2_report');
+  });
+
+  it('no stage bypasses it: confirm, acknowledge, create assets and dry run refuse an original-format report', async () => {
+    const b = twoAccounts(ISA_ROWS, TRD_ROWS);
+    const stored = await storeReport(b, store());
+    const common = { supabase: db.client(), userId: U, now: NOW, store: store(), reportSha256: stored.sha256 };
+    const c = await confirmIbkrImport({ ...common, runId: '00000000-0000-0000-0000-00000000f002', approvedFingerprint: 'x' });
+    expect(c).toMatchObject({ status: 'refused', code: 'original_format_not_accepted' });
+    const a = await acknowledgeIbkrReviewItems({ ...common, approvedFingerprint: 'x', items: [], note: 'n' });
+    expect(a).toMatchObject({ status: 'refused', code: 'original_format_not_accepted' });
+    const m = await createIbkrAssets({ ...common, confirmedTickers: ['ACME'], manualTickerMetadata: {} });
+    expect(m.status).toBe('refused');
+    const d = await dryRunIbkrImport({ supabase: db.client(), userId: U, now: NOW, bytes: b, sha256: stored.sha256 });
+    expect(d.stop!.code).toBe('original_format_not_accepted');
+    expect(db.rpcCalls).toHaveLength(0);
+    expect(db.writes).toEqual([]);
+  });
+});
+
+// ------------------------------------------------------------ report generation time (IBKR's time zone)
+
+describe('report generation time', () => {
+  it('a report generated on its last day is refused (that day may be incomplete)', async () => {
+    const p = await preview(report(ISA_ROWS, TRD_ROWS, { ...PERIOD, generated: '2026-03-31;23:59:59' }));
+    expect(p.stop!.code).toBe('report_generated_too_early');
+  });
+  it('a report stating a generation time later than now is refused', async () => {
+    const p = await preview(report(ISA_ROWS, TRD_ROWS, { ...PERIOD, generated: '2026-04-02;08:00:01' })); // 12:00:01 UTC (EDT)
+    expect(p.stop!.code).toBe('report_generated_in_future');
+    const q = await preview(report(ISA_ROWS, TRD_ROWS, { ...PERIOD, generated: '2026-04-02;08:00:00' })); // exactly now
+    expect(q.status).toBe('ready');
+  });
+  it('a generation time that does not exist in New York (clocks forward) is refused', async () => {
+    const p = await preview(report(ISA_ROWS, TRD_ROWS, { from: '2026-03-01', to: '2026-03-07', generated: '2026-03-08;02:30:00' }));
+    expect(p.stop!.code).toBe('invalid_report_header');
+  });
+  it('summer time is applied: a report generated at 23:30 New York time on 1 July is 03:30 UTC on 2 July', async () => {
+    const julyIsa: Rows = { Trades: [trade({ DateTime: '2026-06-15;10:00:00' })] };
+    const b = report(julyIsa, {}, { from: '2026-06-01', to: '2026-06-30', generated: '2026-07-01;23:30:00' });
+    expect((await preview(b, { now: new Date('2026-07-02T03:45:00Z') })).status).not.toBe('stopped');
+    expect((await preview(b, { now: new Date('2026-07-02T03:15:00Z') })).stop!.code).toBe('report_generated_in_future');
+  });
+  it('the last day must be over in New York (summer): 1 July ends at 04:00 UTC on 2 July', async () => {
+    const b = (generated: string) => report({}, {}, { from: '2026-06-01', to: '2026-07-01', generated });
+    expect((await preview(b('2026-07-01;23:00:00'), { now: new Date('2026-07-02T03:30:00Z') })).stop!.code).toBe('period_not_complete');
+    expect((await preview(b('2026-07-02;00:10:00'), { now: new Date('2026-07-02T04:30:00Z') })).status).not.toBe('stopped');
   });
 });
 
@@ -202,7 +320,7 @@ describe('new tickers', () => {
     expect(p.status).toBe('needs_assets');
     expect(p.fingerprint).toBeNull();
     expect(p.newTickers).toEqual([{ ticker: 'NEWCO', name: null, currency: null, needsManualCurrency: true }]);
-    const args = { supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY, store: store(), reportSha256: p.report.sha256 };
+    const args = { supabase: db.client(), userId: U, now: NOW, store: store(), reportSha256: p.report.sha256 };
     expect((await createIbkrAssets({ ...args, confirmedTickers: ['OTHER'], manualTickerMetadata: {} })).code).toBe('ticker_not_in_report');
     expect((await createIbkrAssets({ ...args, confirmedTickers: ['NEWCO'], manualTickerMetadata: {} })).status).toBe('missing_currency');
     const made = await createIbkrAssets({ ...args, confirmedTickers: ['NEWCO'], manualTickerMetadata: { NEWCO: { currency: 'USD' } as any } });
@@ -282,7 +400,7 @@ describe('acknowledging a historical row already recorded (near match)', () => {
     quantity: 5, price: 12, fee: 0, cash_value: 0, cash_ccy: 'GBP', settle_value: 60, settle_ccy: 'USD',
     cash_fx_to_portfolio: 0.8, split_factor: null, notes: 'ACME | ACME move', source_key: null, created_at: '2026-03-16T00:00:00Z', ...over,
   });
-  const ackArgs = (p: IbkrPreview) => ({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY, store: store(),
+  const ackArgs = (p: IbkrPreview) => ({ supabase: db.client(), userId: U, now: NOW, store: store(),
     reportSha256: p.report.sha256, approvedFingerprint: p.fingerprint! });
 
   it('shows the near match with its only difference, records both sides bound to the reviewed values, and never changes the row', async () => {
@@ -367,7 +485,7 @@ describe('dry run (analysis only)', () => {
     for (const x of db.t.portfolios) x.ingest_baseline = null;
     const before = db.snapshot();
     const b = report();
-    const d = await dryRunIbkrImport({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY, bytes: b, sha256: 'a'.repeat(64) });
+    const d = await dryRunIbkrImport({ supabase: db.client(), userId: U, now: NOW, bytes: b, sha256: 'a'.repeat(64) });
     expect(d.mode).toBe('dry_run_analysis');
     expect(d.runId).toBeNull();
     expect(d.fingerprint).toBeNull();
@@ -384,7 +502,7 @@ describe('dry run (analysis only)', () => {
     const stored = await storeReport(b, store());
     const p = await preview(b);
     expect(p.status).toBe('blocked'); // the real preview: missing baseline
-    const out = await confirmIbkrImport({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY, store: store(),
+    const out = await confirmIbkrImport({ supabase: db.client(), userId: U, now: NOW, store: store(),
       runId: '00000000-0000-0000-0000-00000000f001', reportSha256: stored.sha256, approvedFingerprint: p.fingerprint! });
     expect(out.status).toBe('failed');
     expect(out.code).toBe('plan_not_ready');
@@ -395,7 +513,7 @@ describe('dry run (analysis only)', () => {
 
   it('names the tickers that are not assets yet, without any lookup', async () => {
     const b = report({ ...ISA_ROWS, Trades: [trade({ Symbol: 'NEWCO', Description: 'NEWCO INC' })] });
-    const d = await dryRunIbkrImport({ supabase: db.client(), userId: U, statedPeriod: PERIOD, today: TODAY, bytes: b, sha256: 'a'.repeat(64) });
+    const d = await dryRunIbkrImport({ supabase: db.client(), userId: U, now: NOW, bytes: b, sha256: 'a'.repeat(64) });
     expect(d.status).toBe('needs_assets');
     expect(d.newTickers!.map((t) => t.ticker)).toEqual(['NEWCO']);
     expect(network.calls).toEqual([]);
@@ -416,89 +534,100 @@ describe('dry run (analysis only)', () => {
   });
 });
 
-// ------------------------------------------------------------ requested coverage, observed activity, verified completeness
+// ------------------------------------------------------------ coverage: verified from the report; earlier user-stated history
 // Amendment approved 2026-12-17: a user-stated end is accepted, never verified;
 // it cannot advance the verified position or conceal a later coverage gap.
+// v2 (2026-12-17): the report's own period is broker evidence and IS verified.
+// User-stated runs remain only as history (the runs recorded before v2).
 // Activity dates are information only; dormant accounts are normal.
 
-describe('an overstated report period cannot conceal a coverage gap', () => {
-  const LATER = '2026-08-02';
-  const OVERSTATED = { from: '2026-03-01', to: '2026-06-30' }; // the file really holds March only
+describe('earlier user-stated coverage cannot conceal a coverage gap', () => {
+  const LATER = new Date('2026-08-02T12:00:00Z');
   const JULY = { from: '2026-07-01', to: '2026-07-31' };
-  const julyReport = (isaExtra: Record<string, string>[] = []) => twoAccounts(
+  const julyReport = (o: V2Options = JULY, isaExtra: Record<string, string>[] = []) => report(
     { Trades: [trade({ TradeID: '2001', DateTime: '2026-07-02;10:15:00' }), ...isaExtra] },
-    { CashTxn: [cash({ AccountAlias: TRD, Type: 'Broker Interest Received', Symbol: '', Amount: '2', CurrencyPrimary: 'GBP', FXRateToBase: '1', 'Date/Time': '2026-07-03' })] });
-  const at = (statedPeriod: { from: string; to: string }, confirmations?: { acceptStatedCoverage?: boolean; noActivity?: string[] }) =>
-    ({ statedPeriod, today: LATER, ...(confirmations ? { confirmations } : {}) });
+    { CashTxn: [cash({ AccountAlias: TRD, Type: 'Broker Interest Received', Symbol: '', Amount: '2', CurrencyPrimary: 'GBP', FXRateToBase: '1', 'Date/Time': '2026-07-03' })] },
+    o);
+  const at = (confirmations?: { acceptStatedCoverage?: boolean; noActivity?: string[] }) =>
+    ({ now: LATER, ...(confirmations ? { confirmations } : {}) });
 
-  async function importOverstated() {
-    const p = await preview(report(), at(OVERSTATED));
-    expect(p.status).toBe('ready'); // no warning from the age of the last activity
-    expect(p.plan!.holds).toEqual([]);
-    expect(p.coverage).toMatchObject({ requested: OVERSTATED, verified: false, acceptedThrough: '2026-06-30' });
-    expect(p.coverage!.observedActivity.find((a) => a.portfolioId === PISA)!.lastActivity).toBe('2026-03-05');
-    expect((await confirm(p, at(OVERSTATED))).status).toBe('complete');
+  /** March imported from a v2 report (verified through 31 March), then a recorded user-stated run (history) claiming through 30 June. */
+  async function importMarchThenStatedHistory() {
+    const p = await preview(report(), at());
+    expect(p.status).toBe('ready');
+    expect((await confirm(p, at())).status).toBe('complete');
+    db.t.import_runs.push({ id: '00000000-0000-0000-0000-0000000000e3', user_id: U, broker: 'IBKR', origin: 'manual',
+      portfolio_ids: [PISA, PTRD], status: 'complete', coverage_from: '2026-04-01', coverage_to: '2026-06-30',
+      complete_through: '2026-06-30', coverage_source: 'user_stated', plan_fingerprint: 'f', created_at: new Date().toISOString() });
   }
 
-  it('the overstated end is accepted but never verified', async () => {
-    await importOverstated();
+  it('the stated history is accepted but never verified', async () => {
+    await importMarchThenStatedHistory();
     expect(await importPositions(db.client(), U, [PISA, PTRD])).toEqual({ [PISA]: '2026-06-30', [PTRD]: '2026-06-30' });
-    expect(await importPositions(db.client(), U, [PISA, PTRD], { verifiedOnly: true })).toEqual({ [PISA]: null, [PTRD]: null });
+    expect(await importPositions(db.client(), U, [PISA, PTRD], { verifiedOnly: true })).toEqual({ [PISA]: '2026-03-31', [PTRD]: '2026-03-31' });
   });
 
   it('the next report is held (coverage_unverified): the gap is measured from verified coverage, and nothing is written', async () => {
-    await importOverstated();
+    await importMarchThenStatedHistory();
     const before = db.t.transactions.length;
-    const p = await preview(julyReport(), at(JULY));
+    const p = await preview(julyReport(), at());
     expect(p.status).toBe('held');
     expect(p.plan!.holds.map((h) => [h.code, h.portfolio_id]).sort()).toEqual([['coverage_unverified', PISA], ['coverage_unverified', PTRD]]);
-    expect(p.plan!.holds[0].detail).toContain('verified only through 2026-02-28');
-    const out = await confirm(p, at(JULY));
+    expect(p.plan!.holds[0].detail).toContain('verified only through 2026-03-31');
+    const out = await confirm(p, at());
     expect(out.status).toBe('failed');
     expect(out.code).toBe('plan_not_ready');
     expect(db.t.transactions).toHaveLength(before);
   });
 
-  it('a report covering the gap finds the rows the overstated report never contained', async () => {
-    await importOverstated();
+  it('a report covering the gap finds the rows the stated history never contained', async () => {
+    await importMarchThenStatedHistory();
     const april = trade({ TradeID: '1501', DateTime: '2026-04-14;10:15:00' }); // the missed row
-    const p = await preview(twoAccounts({ ...ISA_ROWS, Trades: [...ISA_ROWS.Trades!, april] }, TRD_ROWS), at({ from: '2026-03-01', to: '2026-07-31' }));
+    const p = await preview(report({ ...ISA_ROWS, Trades: [...ISA_ROWS.Trades!, april] }, TRD_ROWS, { from: '2026-03-01', to: '2026-07-31' }), at());
     expect(p.status).toBe('ready');
     expect(p.plan!.counts).toMatchObject({ already_imported: 5, new: 1 });
     expect(p.plan!.rows.find((r) => r.outcome === 'new')!.date).toBe('2026-04-14');
   });
 
   it('only the user\'s explicit confirmation relies on stated coverage, and it is recorded on the run', async () => {
-    await importOverstated();
-    const p = await preview(julyReport(), at(JULY, { acceptStatedCoverage: true }));
+    await importMarchThenStatedHistory();
+    const p = await preview(julyReport(), at({ acceptStatedCoverage: true }));
     expect(p.status).toBe('ready');
     expect(p.coverage!.reliesOnStatedCoverage).toBe(true);
     // The confirmation is part of the approved plan: confirming without it is stale.
-    expect((await confirm(p, at(JULY))).code).toBe('stale_plan');
-    const p2 = await preview(julyReport(), at(JULY, { acceptStatedCoverage: true }));
-    const out = await confirm(p2, at(JULY, { acceptStatedCoverage: true }));
+    expect((await confirm(p, at())).code).toBe('stale_plan');
+    const p2 = await preview(julyReport(), at({ acceptStatedCoverage: true }));
+    const out = await confirm(p2, at({ acceptStatedCoverage: true }));
     expect(out.status).toBe('complete');
-    expect(db.run(p2.runId!).reconciliation.report.coverage).toMatchObject({ verified: false, reliesOnStatedCoverage: true });
-    expect(await importPositions(db.client(), U, [PISA], { verifiedOnly: true })).toEqual({ [PISA]: null });
+    expect(db.run(p2.runId!).reconciliation.report.coverage).toMatchObject({ verified: true, reliesOnStatedCoverage: true });
+    // The July report's own period is verified; the stated April-June history still is not.
+    expect(await importPositions(db.client(), U, [PISA], { verifiedOnly: true })).toEqual({ [PISA]: '2026-07-31' });
   });
 
   it('a confirmation cannot bridge days beyond even the stated coverage', async () => {
-    await importOverstated();
-    const p = await preview(julyReport(), at({ from: '2026-07-05', to: '2026-07-31' }, { acceptStatedCoverage: true }));
-    expect(p.status).toBe('blocked'); // the July 2/3 rows fall outside this stated period
-    const fromJul2 = { from: '2026-07-02', to: '2026-07-31' };
-    const q = await preview(julyReport(), at(fromJul2, { acceptStatedCoverage: true }));
+    await importMarchThenStatedHistory();
+    const p = await preview(julyReport({ from: '2026-07-05', to: '2026-07-31' }), at({ acceptStatedCoverage: true }));
+    expect(p.status).toBe('blocked'); // the July 2/3 rows fall outside this report's period
+    const q = await preview(julyReport({ from: '2026-07-02', to: '2026-07-31' }), at({ acceptStatedCoverage: true }));
     expect(q.status).toBe('held');
     expect(q.plan!.holds.map((h) => h.code)).toEqual(['coverage_gap', 'coverage_gap']);
   });
 
   it('broker-evidenced coverage does advance the verified position: no hold, no confirmation needed', async () => {
-    await importOverstated();
+    await importMarchThenStatedHistory();
     db.t.import_runs.push({ id: '00000000-0000-0000-0000-0000000000e1', user_id: U, broker: 'IBKR', origin: 'automated',
       portfolio_ids: [PISA, PTRD], status: 'complete', coverage_from: '2026-03-01', coverage_to: '2026-06-30',
       complete_through: '2026-06-30', coverage_source: 'broker_request', plan_fingerprint: 'f', created_at: new Date().toISOString() });
     expect(await importPositions(db.client(), U, [PISA], { verifiedOnly: true })).toEqual({ [PISA]: '2026-06-30' });
-    expect((await preview(julyReport(), at(JULY))).status).toBe('ready');
+    expect((await preview(julyReport(), at())).status).toBe('ready');
+  });
+
+  it('consecutive v2 reports need no confirmation: each verified period reaches the next report\'s start', async () => {
+    expect((await confirm(await preview(report(), at()), at())).status).toBe('complete');
+    const april = report({ Trades: [trade({ TradeID: '3001', DateTime: '2026-04-10;10:00:00' })] }, {}, { from: '2026-04-01', to: '2026-04-30' });
+    const p = await preview(april, at());
+    expect(p.status).toBe('ready');
+    expect(p.plan!.holds).toEqual([]);
   });
 
   it('an automated run without broker evidence of its period is refused before anything is written', async () => {
@@ -512,55 +641,46 @@ describe('an overstated report period cannot conceal a coverage gap', () => {
   });
 });
 
-describe('dormant accounts', () => {
-  it('an account without rows is refused as missing unless the user confirms it had no activity', async () => {
-    const b = twoAccounts(ISA_ROWS, {}); // TRD's section set is present but empty
+describe('dormant accounts (evidenced by IBKR in the v2 report)', () => {
+  it('an account listed with only empty sections imports normally: no warning, recorded as broker-evidenced', async () => {
+    const b = report(ISA_ROWS, {}); // TRD is listed by IBKR with five empty sections
     const p = await preview(b);
-    expect(p.stop!.code).toBe('account_missing');
-    expect(p.stop!.message).toContain('confirm that explicitly');
-  });
-
-  it('the refusal names the accounts without rows by id and friendly name, so the page can offer the confirmation (batch 2d)', async () => {
-    const p = await preview(twoAccounts(ISA_ROWS, {}));
-    expect(p.stop!.code).toBe('account_missing');
-    expect(p.stop!.accounts).toEqual([{ portfolioId: PTRD, portfolio: 'IBKR TRD STK' }]);
-    // Other refusals carry no account list.
-    const q = await preview(twoAccounts(ISA_ROWS, { CashTxn: [cash({ AccountAlias: 'STRANGER' })] }));
-    expect(q.stop!.accounts).toBeUndefined();
-  });
-
-  it('a confirmed dormant account imports normally: no warning, recorded as the user\'s confirmation', async () => {
-    const b = twoAccounts(ISA_ROWS, {});
-    const c = { confirmations: { noActivity: [PTRD] } };
-    const p = await preview(b, c);
     expect(p.status).toBe('ready');
     expect(p.plan!.holds).toEqual([]);
     expect(p.coverage!.observedActivity.find((a) => a.portfolioId === PTRD))
-      .toMatchObject({ rows: 0, firstActivity: null, lastActivity: null, noActivity: 'user_confirmed' });
-    const out = await confirm(p, c);
+      .toMatchObject({ rows: 0, firstActivity: null, lastActivity: null, noActivity: 'broker_evidenced' });
+    expect(p.coverage!.observedActivity.find((a) => a.portfolioId === PISA)!.noActivity).toBeNull();
+    const out = await confirm(p);
     expect(out.status).toBe('complete');
     expect(txOf(PTRD)).toHaveLength(0);
-    expect(db.run(p.runId!).reconciliation.report.coverage.observedActivity.find((a: any) => a.portfolioId === PTRD).noActivity).toBe('user_confirmed');
-    expect(await importPositions(db.client(), U, [PTRD], { verifiedOnly: true })).toEqual({ [PTRD]: null });
+    expect(db.run(p.runId!).reconciliation.report.coverage.observedActivity.find((a: any) => a.portfolioId === PTRD).noActivity).toBe('broker_evidenced');
+    // The report's period is verified for the dormant account too.
+    expect(await importPositions(db.client(), U, [PTRD], { verifiedOnly: true })).toEqual({ [PTRD]: '2026-03-31' });
   });
 
-  it('every account dormant: a confirmed report with no rows records nothing new', async () => {
-    const c = { confirmations: { noActivity: [PISA, PTRD] } };
-    const p = await preview(twoAccounts({}, {}), c);
+  it('every account dormant: the report records nothing new', async () => {
+    const p = await preview(report({}, {}));
     expect(p.status).toBe('ready');
-    expect((await confirm(p, c)).status).toBe('nothing_new');
+    expect((await confirm(p)).status).toBe('nothing_new');
   });
 
-  it('a confirmation cannot contradict the report or name a portfolio not linked to IBKR', async () => {
-    expect((await preview(report(), { confirmations: { noActivity: [PISA] } })).stop!.code).toBe('no_activity_contradicted');
-    expect((await preview(twoAccounts(ISA_ROWS, {}), { confirmations: { noActivity: [PTRD, POTHER] } })).stop!.code).toBe('invalid_confirmation');
+  it('a linked account the report does not list is refused, and names the account; no confirmation can replace it', async () => {
+    const p = await preview(v2Bytes(v2Lines([{ account: ISA_NO, rows: ISA_ROWS }], PERIOD)));
+    expect(p.stop!.code).toBe('account_missing');
+    expect(p.stop!.accounts).toEqual([{ portfolioId: PTRD, portfolio: 'IBKR TRD STK' }]);
+    expect(p.stop!.message).not.toMatch(/confirm/i);
+    // Other refusals carry no account list.
+    const q = await preview(twoAccounts(ISA_ROWS, TRD_ROWS));
+    expect(q.stop!.accounts).toBeUndefined();
   });
 
-  it('a confirmation is bound to the approved preview: confirming without it is refused', async () => {
-    const b = twoAccounts(ISA_ROWS, {});
-    const p = await preview(b, { confirmations: { noActivity: [PTRD] } });
-    const out = await confirm(p);
-    expect(out).toMatchObject({ status: 'refused', code: 'account_missing' });
+  it('a "no activity" confirmation is never accepted, at any stage', async () => {
+    const c = { confirmations: { noActivity: [PTRD] } };
+    expect((await preview(report(ISA_ROWS, {}), c)).stop!.code).toBe('confirmation_not_applicable');
+    expect((await preview(v2Bytes(v2Lines([{ account: ISA_NO, rows: ISA_ROWS }], PERIOD)), c)).stop!.code).toBe('confirmation_not_applicable');
+    const p = await preview(report(ISA_ROWS, {}));
+    const out = await confirm(p, c);
+    expect(out).toMatchObject({ status: 'refused', code: 'confirmation_not_applicable' });
     expect(db.t.transactions).toHaveLength(0);
   });
 });

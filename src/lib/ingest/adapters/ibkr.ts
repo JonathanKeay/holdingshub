@@ -20,6 +20,15 @@
 //   - Additional structural checks (see validateStructure): the file must end
 //     with a line break, every row's AccountAlias must be mapped, and the five
 //     sections must come in complete per-account sets.
+//
+// Two layouts of the same five sections are read (readIbkrReport): the
+// original query's plain CSV, exactly as before, and the "HoldingsHub Export
+// v2" query's CSV with IBKR's header and trailer records (approved
+// 2026-12-17). Both feed the same, unchanged transformation. Only the v2
+// layout carries account numbers, its period and end-of-section counts; the
+// import requires it (ibkrImport.ts). The original layout stays readable for
+// the parity and analysis tools.
+//
 // For any report the workbook processes without errors, the rows are meant
 // to be identical. That is verified by the parity comparison against the
 // workbook's own output (tools/ibkr-parity/), not assumed.
@@ -111,6 +120,14 @@ export type IbkrStructure = {
    * not an empty section set exists for it.
    */
   expectedAliasesNotObserved: string[];
+  /** Which layout the report has. */
+  format: 'original' | 'v2';
+  /**
+   * v2 only: the report's own header and its accounts, each listed by IBKR
+   * with all five sections (including accounts without rows). Every listed
+   * account is mapped (checked like every row's account).
+   */
+  v2?: { header: IbkrV2Header; accounts: IbkrV2Account[] };
 };
 
 export type IbkrControls = {
@@ -153,19 +170,23 @@ function fail(code: string, message: string, line: number | null = null): never 
  * line is allowed, which the section width check enforces as in the workbook.
  */
 export function splitLines(bytes: Uint8Array): string[] {
-  if (bytes.length === 0) fail('IBKR.EmptyReport', 'The report is empty');
-  let text: string;
-  try {
-    text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
-  } catch {
-    fail('IBKR.InvalidEncoding', 'The report is not valid UTF-8 text');
-  }
+  const text = decodeReportText(bytes);
   if (!/[\r\n]$/.test(text)) {
     fail('IBKR.TruncatedReport', 'The report does not end with a line break, so it may be cut off');
   }
   const lines = text.split(/\r\n|\r|\n/);
   lines.pop(); // the empty remainder after the final line break
   return lines;
+}
+
+/** UTF-8 text of a report (a leading byte-order mark removed); empty or invalid UTF-8 is refused. */
+function decodeReportText(bytes: Uint8Array): string {
+  if (bytes.length === 0) fail('IBKR.EmptyReport', 'The report is empty');
+  try {
+    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes);
+  } catch {
+    fail('IBKR.InvalidEncoding', 'The report is not valid UTF-8 text');
+  }
 }
 
 /**
@@ -224,7 +245,7 @@ export function isIbkrSectionHeaderLine(line: string): boolean {
   return matchSectionType(parseLine(line.replace(/^\uFEFF/, ''), 1)) !== null;
 }
 
-type Block = { type: SectionType; headerLine: number; rows: { line: number; fields: string[] }[] };
+export type Block = { type: SectionType; headerLine: number; rows: { line: number; fields: string[] }[] };
 
 /** DetectBlocks, as in the workbook. */
 export function detectBlocks(lines: string[]): Block[] {
@@ -253,6 +274,193 @@ export function detectBlocks(lines: string[]): Block[] {
     }
     return { type: h.type, headerLine: h.pos + 1, rows };
   });
+}
+
+// ---------------------------------------------------------------- "HoldingsHub Export v2" (header and trailer records)
+
+/**
+ * The v2 report: the same five sections, fields and order as the original
+ * query, with IBKR's header and trailer records (verified 2026-12-17 on
+ * samples S1, S2 and S3):
+ *
+ *   BOF, account, query name, ?, from date, to date, generated "YYYY-MM-DD;HH:MM:SS", ?, ?
+ *   per account:  BOA, account
+ *                 per section:  BOS, code, name / column header / rows / EOS, code, row count, total
+ *                 EOA, account
+ *   EOF
+ *
+ * The section's first column is called ClientAccountID instead of
+ * AccountAlias; with "Display Account Alias in Place of Account ID" = No it
+ * holds the account number. The file ends with "EOF" without a final line
+ * break. Recognising the format establishes structure, completeness and the
+ * report's own period only: which values are accepted as account identity is
+ * decided by the caller (the import requires account numbers).
+ *
+ * Not relied on (recorded only): the BOF fields "?" and the EOS total, whose
+ * meaning is not documented.
+ */
+export const V2_SECTIONS: readonly { code: string; name: string; type: SectionType }[] = [
+  { code: 'TRNT', name: 'Trades; trade date basis', type: 'Trades' },
+  { code: 'FXTR', name: 'Forex P/L Details', type: 'ForexPL' },
+  { code: 'CORP', name: 'Corporate Actions', type: 'CorporateActions' },
+  { code: 'CTRN', name: 'Cash Transactions', type: 'CashTxn' },
+  { code: 'TRFR', name: 'Transfers', type: 'Transfers' },
+];
+const V2_ACCOUNT_COLUMN = 'ClientAccountID';
+const V2_RECORD_TYPES = new Set(['BOF', 'EOF', 'BOA', 'EOA', 'BOS', 'EOS']);
+
+export type IbkrV2Header = {
+  /** BOF account: recorded only (the samples show the login account). */
+  account: string;
+  queryName: string;
+  from: string;
+  to: string;
+  /** As written by IBKR, "YYYY-MM-DD;HH:MM:SS", in IBKR's time zone (see ibkrTime.ts). */
+  generated: string;
+  /** BOF fields 4, 8 and 9 as written; meaning undocumented, never relied on. */
+  unexplained: string[];
+};
+
+export type IbkrV2Account = {
+  account: string;
+  /** 1-based line of the BOA record. */
+  line: number;
+  /** Per section: the EOS row count (checked) and EOS total (recorded only). */
+  sections: Record<SectionType, { rows: number; eosTotal: string }>;
+};
+
+export type IbkrReportRead =
+  | { format: 'original'; blocks: Block[] }
+  | { format: 'v2'; blocks: Block[]; header: IbkrV2Header; accounts: IbkrV2Account[] };
+
+/** True when a line is a v2 report's BOF record. Used by the import page to recognise the format from the first line. */
+export function isIbkrV2HeaderLine(line: string): boolean {
+  try {
+    const f = parseLine(line.replace(/^\uFEFF/, ''), 1);
+    return f.length > 0 && f[0] === 'BOF';
+  } catch {
+    return false;
+  }
+}
+
+/** The report's format from its first line only: 'v2' (BOF record), 'original' (an original section header) or null. */
+export function ibkrReportFormatOf(bytes: Uint8Array): 'v2' | 'original' | null {
+  let text: string;
+  try { text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes); } catch { return null; }
+  const i = text.search(/\r|\n/);
+  const first = i === -1 ? text : text.slice(0, i);
+  if (isIbkrV2HeaderLine(first)) return 'v2';
+  if (isIbkrSectionHeaderLine(first)) return 'original';
+  return null;
+}
+
+/**
+ * Reads either format into the same section blocks, with each data row's real
+ * line number. The original format is read exactly as before (detectBlocks).
+ * A v2 report is accepted only in the exact layout above; any deviation stops
+ * the whole report.
+ */
+export function readIbkrReport(bytes: Uint8Array): IbkrReportRead {
+  const text = decodeReportText(bytes);
+  const nl = text.search(/\r|\n/);
+  const first = nl === -1 ? text : text.slice(0, nl);
+  if (!isIbkrV2HeaderLine(first)) return { format: 'original', blocks: detectBlocks(splitLines(bytes)) };
+  return readV2(text);
+}
+
+function readV2(text: string): Extract<IbkrReportRead, { format: 'v2' }> {
+  const lines = text.split(/\r\n|\r|\n/);
+  // IBKR writes no final line break; one is tolerated. Anything else after EOF is refused below.
+  if (lines.length > 1 && lines[lines.length - 1] === '') lines.pop();
+  const parsed: string[][] = [];
+  const at = (i: number): string[] | null => {
+    if (i >= lines.length) return null;
+    if (parsed[i] === undefined) parsed[i] = parseLine(lines[i], i + 1);
+    return parsed[i];
+  };
+  const ended = (where: string): never =>
+    fail('IBKR.TruncatedReport', `The report ends ${where}, before its end-of-file record, so it is incomplete`);
+
+  const bof = at(0)!;
+  if (bof.length !== 9) fail('IBKR.V2InvalidHeader', `The report header (BOF) has ${bof.length} fields; 9 are expected`, 1);
+  const [, account, queryName, u4, from, to, generated, u8, u9] = bof;
+  if (!account || !queryName) fail('IBKR.V2InvalidHeader', 'The report header (BOF) has no account or query name', 1);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(from) || !isRealDate(from) || !/^\d{4}-\d{2}-\d{2}$/.test(to) || !isRealDate(to) || from > to) {
+    fail('IBKR.V2InvalidPeriod', `The report header's period "${from}" to "${to}" is not a valid period`, 1);
+  }
+  const g = /^(\d{4}-\d{2}-\d{2});(\d{2}):(\d{2}):(\d{2})$/.exec(generated);
+  if (!g || !isRealDate(g[1]) || Number(g[2]) > 23 || Number(g[3]) > 59 || Number(g[4]) > 59) {
+    fail('IBKR.V2InvalidHeader', `The report header's generation time "${generated}" is not valid`, 1);
+  }
+  const header: IbkrV2Header = { account, queryName, from, to, generated, unexplained: [u4, u8, u9] };
+
+  const blocks: Block[] = [];
+  const accounts: IbkrV2Account[] = [];
+  const seen = new Set<string>();
+  let i = 1;
+  for (;;) {
+    const f = at(i) ?? ended('after the last account');
+    if (f[0] === 'EOF') {
+      if (f.length !== 1) fail('IBKR.V2UnexpectedLine', 'The end-of-file record (EOF) is malformed', i + 1);
+      if (i !== lines.length - 1) fail('IBKR.V2ContentAfterEnd', 'There is content after the end-of-file record (EOF)', i + 2);
+      break;
+    }
+    if (f[0] !== 'BOA' || f.length !== 2 || !f[1]) {
+      fail('IBKR.V2UnexpectedLine', 'Expected the start of an account (BOA) or the end of the file (EOF)', i + 1);
+    }
+    const acct = f[1];
+    if (seen.has(acct)) fail('IBKR.DuplicateAccountSectionSet', 'One account appears more than once in the report', i + 1);
+    seen.add(acct);
+    const entry: IbkrV2Account = { account: acct, line: i + 1, sections: {} as IbkrV2Account['sections'] };
+    i++;
+    for (const s of V2_SECTIONS) {
+      const bos = at(i) ?? ended(`inside an account, before its ${s.name} section`);
+      if (bos[0] !== 'BOS' || bos.length !== 3 || bos[1] !== s.code || bos[2] !== s.name) {
+        fail('IBKR.V2SectionOrder',
+          `Expected the ${s.name} section (BOS ${s.code}) here. Every account must have the five sections in IBKR's order`, i + 1);
+      }
+      i++;
+      const head = at(i) ?? ended(`inside the ${s.name} section`);
+      const expected = [V2_ACCOUNT_COLUMN, ...SECTION_SIGNATURES[s.type].slice(1)];
+      if (!sameList(head, expected)) {
+        fail('IBKR.V2UnexpectedHeader', `The ${s.name} section's column header is not the expected one`, i + 1);
+      }
+      const headerLine = i + 1;
+      i++;
+      const rows: Block['rows'] = [];
+      for (;;) {
+        const r = at(i) ?? ended(`inside the ${s.name} section`);
+        if (r[0] === 'EOS') break;
+        if (r.length === 0) fail('IBKR.V2UnexpectedLine', `An empty line inside the ${s.name} section`, i + 1);
+        if (V2_RECORD_TYPES.has(r[0])) {
+          fail('IBKR.V2SectionNotClosed', `The ${s.name} section has no end-of-section record (EOS)`, i + 1);
+        }
+        if (r.length !== expected.length) {
+          fail('IBKR.MalformedSection', `Malformed ${s.type} section (header at line ${headerLine}): a row has a different field count than its header`, i + 1);
+        }
+        if (r[0] !== acct) fail('IBKR.V2RowAccountMismatch', `A ${s.name} row belongs to a different account than its section`, i + 1);
+        rows.push({ line: i + 1, fields: r });
+        i++;
+      }
+      const eos = at(i)!;
+      if (eos.length !== 4 || eos[1] !== s.code) fail('IBKR.V2SectionNotClosed', `The ${s.name} section's end record (EOS) does not match it`, i + 1);
+      if (!/^\d+$/.test(eos[2]) || Number(eos[2]) !== rows.length) {
+        fail('IBKR.V2SectionCountMismatch',
+          `The ${s.name} section has ${rows.length} rows, but its end record says ${eos[2]}: the report is incomplete or altered`, i + 1);
+      }
+      entry.sections[s.type] = { rows: rows.length, eosTotal: eos[3] };
+      blocks.push({ type: s.type, headerLine, rows });
+      i++;
+    }
+    const eoa = at(i) ?? ended('inside an account, before its end record (EOA)');
+    if (eoa[0] !== 'EOA' || eoa.length !== 2 || eoa[1] !== acct) {
+      fail('IBKR.V2AccountNotClosed', 'An account\'s end record (EOA) is missing or names a different account', i + 1);
+    }
+    accounts.push(entry);
+    i++;
+  }
+  if (accounts.length === 0) fail('IBKR.NoSectionsFound', 'The report contains no accounts');
+  return { format: 'v2', blocks, header, accounts };
 }
 
 // ---------------------------------------------------------------- values
@@ -649,6 +857,7 @@ function validateStructure(blocks: Block[], accounts: IbkrAccount[]): IbkrStruct
     sectionSets: sets,
     aliasesObserved: expected.filter((a) => seen.includes(a)),
     expectedAliasesNotObserved: expected.filter((a) => !seen.includes(a)),
+    format: 'original',
   };
 }
 
@@ -703,17 +912,34 @@ export function computeIbkrRows(bytes: Uint8Array, accounts: IbkrAccount[]): { r
     portfolioOf: (alias, line) => {
       const p = byAlias.get(alias);
       if (p === undefined) {
-        fail('IBKR.UnknownAccount', `Unknown AccountAlias "${alias}". Unknown accounts are never dropped or imported`, line);
+        fail('IBKR.UnknownAccount', `Unknown IBKR account "${alias}" (not linked to any portfolio). Unknown accounts are never dropped or imported`, line);
       }
       return p;
     },
   };
 
-  const blocks = detectBlocks(splitLines(bytes));
+  const read = readIbkrReport(bytes);
+  const blocks = read.blocks;
   // Every row's account must be mapped, in every section (the workbook checks
   // this lazily, only for rows it outputs).
   for (const b of blocks) for (const r of b.rows) ctx.portfolioOf(r.fields[0], r.line);
+  // v2: so must every account IBKR lists, including one whose sections are all empty.
+  if (read.format === 'v2') for (const a of read.accounts) ctx.portfolioOf(a.account, a.line);
   const structure = validateStructure(blocks, accounts);
+  if (read.format === 'v2') {
+    // One section set per listed account, in order; an empty set is that account's.
+    if (structure.sectionSets.length !== read.accounts.length) {
+      fail('IBKR.V2SectionOrder', 'The section sets do not correspond one-to-one to the accounts listed in the report');
+    }
+    structure.sectionSets.forEach((s, k) => {
+      if (s.alias !== null && s.alias !== read.accounts[k].account) {
+        fail('IBKR.V2RowAccountMismatch', 'A section set contains rows of a different account than its account record', read.accounts[k].line);
+      }
+      s.alias = read.accounts[k].account;
+    });
+    structure.format = 'v2';
+    structure.v2 = { header: read.header, accounts: read.accounts };
+  }
 
   const controls: IbkrControls = {
     rowCounts: {}, excludedGbpUsdTrades: 0, forexPlTransactionRows: 0, forexPlTotal: {}, fxmTotal: {},

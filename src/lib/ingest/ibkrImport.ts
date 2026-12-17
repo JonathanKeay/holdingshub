@@ -2,7 +2,9 @@
 // batch 2c; docs/BROKER-INGESTION-DESIGN.md §3–§9, §16).
 //
 // Server-side only (service-role client; the caller authenticates and passes
-// the user's id). One original IBKR Flex report with BOTH mapped accounts:
+// the user's id). One IBKR Flex report from the "HoldingsHub Export v2" query
+// (header and trailer records, account numbers; required since 2026-12-17)
+// listing every linked account:
 //
 //   report bytes -> accepted adapter (parseIbkrFlexReport) -> report controls
 //   (checkIbkrControls) -> the CSV import's own row validation and row
@@ -16,38 +18,40 @@
 // content stops the whole report; nothing is imported. The CSV import itself
 // is unchanged.
 //
-// Requested coverage, observed activity and verified completeness are kept
-// apart (approved 2026-12-16; amended 2026-12-17):
-//   - REQUESTED COVERAGE is the period the user states they requested in the
-//     portal (coverage source 'user_stated'); every row must fall inside it.
-//     The run's complete_through is that stated end, ACCEPTED on the user's
-//     statement (end before the upload day, every linked account present or
-//     confirmed without activity, every control passing). It is never
-//     VERIFIED: a plain Flex CSV carries no period, and only broker evidence
-//     of the reporting period (§5) verifies coverage. A stated end therefore
-//     never advances the verified position from which gaps are measured.
-//   - OBSERVED ACTIVITY (each account's first and last row date and row count)
-//     is shown and recorded for information only. It is never evidence of
-//     completeness: accounts can be dormant for months or years.
-//   - An account with no rows is either confirmed by the user as having no
-//     activity in the period (recorded as the user's confirmation), or the
-//     report is refused as missing that account's data.
+// Account identity (§4): only by IBKR account number. Every IBKR portfolio
+// link must be an account number, every account the report lists (including
+// one with only empty sections) must be linked, and every linked account must
+// be listed. An original-format report (aliases only) is refused here: it
+// stays readable only by the parity and analysis tools, and the Excel
+// workbook plus HoldingsHub CSV import remain the fallback.
+//
+// Coverage (§5): the report's own period from IBKR's header (coverage source
+// 'report_metadata', verified). Day boundaries are evaluated in IBKR's time
+// zone (ibkrTime.ts): the period must end before today there, and the report
+// must have been generated after its last day and not in the future. Every
+// row must fall inside the period. This is evidence of the reporting period
+// only: it does not authenticate the uploaded file, and it is not a financial
+// reconciliation (COVERAGE_EVIDENCE_SCOPE). OBSERVED ACTIVITY (each account's
+// first and last row date) is information only. An account IBKR lists with
+// all five sections empty had no activity, by the broker's own report; a
+// user's "no activity" confirmation is no longer accepted.
 //
 // Confirm never trusts rows from the client: it re-reads the stored report
 // (SHA-256 re-checked) and rebuilds everything.
 //
 // Dry runs (dryRunIbkrImport) are analysis only: read-only database access,
 // no report storage, no run, no fingerprint and no run id. Where a portfolio
-// has no baseline they use a STAND-IN (the stated end date, so nothing counts
+// has no baseline they use a STAND-IN (the report's end date, so nothing counts
 // as new). The stand-in is never stored, and a dry-run result cannot be
 // confirmed: it carries no fingerprint, and confirm recomputes from stored data.
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import { randomUUID } from 'node:crypto';
 import {
-  parseIbkrFlexReport, IbkrReportError, IBKR_OUTPUT_COLUMNS,
+  parseIbkrFlexReport, ibkrReportFormatOf, IbkrReportError, IBKR_OUTPUT_COLUMNS,
   type IbkrAccount, type IbkrOutputRow, type IbkrStructure,
 } from '@/lib/ingest/adapters/ibkr';
+import { ibkrToday, ibkrLocalTimeToInstant, IBKR_TIME_ZONE } from '@/lib/ingest/adapters/ibkrTime';
 import { checkIbkrControls, type IbkrControls } from '@/lib/ingest/adapters/ibkrControls';
 import {
   parseImportCsv, validateImportRecords, buildFinalRows, buildAssetsMap, loadFxQuotes,
@@ -68,7 +72,30 @@ import { recordAcknowledgements, type AcknowledgementItem, type AcknowledgementR
 
 export const IBKR_REF_PREFIX = 'IBKR:';
 
-export type StatedPeriod = { from: string; to: string };
+/** IBKR account numbers (e.g. U1234567): the only accepted identity of an IBKR account. */
+export const IBKR_ACCOUNT_NUMBER_RE = /^U\d{5,}$/;
+
+/** Shortened for display and records (U…567); a full account number is never returned to the page or stored on a run. */
+export function shortAccount(account: string): string {
+  return IBKR_ACCOUNT_NUMBER_RE.test(account) ? `U…${account.slice(-3)}` : account;
+}
+
+export const ORIGINAL_FORMAT_MESSAGE =
+  'This is an original-format IBKR Flex report, which identifies accounts by alias only. ' +
+  'The native import needs a report from the HoldingsHub Export v2 query (account numbers, header and trailer records). ' +
+  'Alternatively, use the Excel workbook and import its output as a HoldingsHub CSV.';
+export const NOT_V2_MESSAGE =
+  'This file is not an IBKR report from the HoldingsHub Export v2 query (it does not start with IBKR\'s report header), so it cannot be imported here.';
+
+/** Coverage evidence is kept distinct from other assurances (recorded on every run). */
+export const COVERAGE_EVIDENCE_SCOPE =
+  'The period is IBKR\'s own statement in the report header, checked for internal consistency and completeness. ' +
+  'It does not authenticate the uploaded file and is not a financial reconciliation.';
+
+/** The report's own period (IBKR's header). */
+export type ReportPeriod = { from: string; to: string };
+/** Kept for the run records written before v2 (user-stated periods). */
+export type StatedPeriod = ReportPeriod;
 
 /** Per linked account: what the report itself contains. Information only, never evidence of completeness. */
 export type ObservedActivity = {
@@ -77,21 +104,29 @@ export type ObservedActivity = {
   rows: number;
   firstActivity: string | null;
   lastActivity: string | null;
-  /** Set only for an account with no rows: the user explicitly confirmed it had no activity in the requested period. */
-  noActivity: 'user_confirmed' | null;
+  /** The account number, shortened (U…567). */
+  account: string;
+  /** Set only when IBKR lists the account with all five sections empty: no activity, evidenced by the broker's report. */
+  noActivity: 'broker_evidenced' | null;
 };
 
 /** Recorded on the run (reconciliation.report.coverage) and shown in the preview. */
 export type CoverageRecord = {
-  /** The period as the user stated it was requested. */
-  requested: StatedPeriod;
-  source: 'user_stated';
-  /** Always false for a manual IBKR CSV: verified coverage needs broker evidence of the reporting period (§5). */
-  verified: false;
-  /** The run's complete_through: accepted on the user's statement, NOT verified. Never advances the verified position. */
+  /** The period the report was run for, as IBKR states it in the report header (BOF). */
+  requested: ReportPeriod;
+  /** Broker evidence of the reporting period (§5): the report's own header. */
+  source: 'report_metadata';
+  verified: true;
+  /** The run's complete_through: the report's last day. */
   acceptedThrough: string;
-  /** The checks that had to pass for the stated end to be accepted. */
+  /** The checks that had to pass for the period to be accepted. */
   checks: string[];
+  /** What this coverage evidence does and does not establish (COVERAGE_EVIDENCE_SCOPE). */
+  evidenceScope: string;
+  /** The report header as written by IBKR. Account numbers shortened. */
+  report: {
+    format: 'ibkr_flex_v2'; queryName: string; generated: string; generatedTimeZone: string; generatedAtUtc: string; accounts: string[];
+  };
   observedActivity: ObservedActivity[];
   /** True when the user explicitly relied on earlier user-stated (unverified) coverage to reach this report's start. */
   reliesOnStatedCoverage: boolean;
@@ -99,7 +134,7 @@ export type CoverageRecord = {
 
 /** The user's explicit confirmations, sent with preview, acknowledge, create_assets and confirm alike. */
 export type CoverageConfirmations = {
-  /** Linked portfolios the user confirms had no activity in the requested period. */
+  /** No longer accepted (v2 reports list every account): any value is refused (confirmation_not_applicable). */
   noActivity?: string[];
   /** The user relies on earlier user-stated coverage where verified coverage does not reach this report's start. */
   acceptStatedCoverage?: boolean;
@@ -108,17 +143,17 @@ export type CoverageConfirmations = {
 /** Why a report was refused. Nothing from it can be imported. */
 export type Stop = {
   code: string; message: string; rows?: { row: string; reason: string }[];
-  /** account_missing only: the linked accounts without rows, so the page can offer the "no activity" confirmation (friendly names, no account numbers). */
+  /** account_missing only: the linked accounts the report does not list (friendly names, no account numbers). */
   accounts?: { portfolioId: string; portfolio: string }[];
 };
 
-type IbkrPortfolio = { id: string; name: string; importName: string; alias: string };
+type IbkrPortfolio = { id: string; name: string; importName: string; /** Full IBKR account number (server-side only). */ account: string };
 
 type Prepared =
   | { status: 'stopped'; stop: Stop }
   | { status: 'needs_assets'; portfolios: IbkrPortfolio[]; newTickers: string[]; controls: IbkrControls;
-      assets: ImportAsset[]; statedPeriod: StatedPeriod; coverageRecord: CoverageRecord }
-  | { status: 'planned'; portfolios: IbkrPortfolio[]; controls: IbkrControls; statedPeriod: StatedPeriod;
+      assets: ImportAsset[]; period: ReportPeriod; coverageRecord: CoverageRecord }
+  | { status: 'planned'; portfolios: IbkrPortfolio[]; controls: IbkrControls; period: ReportPeriod;
       coverageRecord: CoverageRecord; coverage: Coverage; acceptStatedCoverage: boolean; rows: ReportRow[]; tickers: string[];
       planInput: PlanInput; acknowledgements: StoredAcknowledgement[]; plan: IngestPlan; applied: number; notApplied: number;
       standInBaselines: string[] };
@@ -132,8 +167,9 @@ export type IbkrPreview = {
   fingerprint: string | null;
   report: { sha256: string; filename: string | null };
   stop?: Stop;
-  accounts?: { portfolioId: string; portfolio: string }[];
-  statedPeriod?: StatedPeriod;
+  accounts?: { portfolioId: string; portfolio: string; /** Shortened account number (U…567). */ account: string }[];
+  /** The report's own period (IBKR's header). */
+  period?: ReportPeriod;
   coverage?: CoverageRecord;
   controls?: IbkrControls;
   newTickers?: { ticker: string; name: string | null; currency: string | null; needsManualCurrency: boolean }[];
@@ -172,33 +208,31 @@ export function ibkrRowsAsCsv(rows: IbkrOutputRow[]): string {
 const rowLabel = (r: IbkrOutputRow) =>
   r.sourceLine ? `${r.section} line ${r.sourceLine}` : `${r.section} ${r.date_time.slice(0, 10)}`;
 
-function validStatedPeriod(p: StatedPeriod | undefined): p is StatedPeriod {
-  return !!p && isIsoDate(p.from) && isIsoDate(p.to) && p.from <= p.to;
-}
 
 // ---------------------------------------------------------------- preparation (shared by preview, confirm, acknowledge, dry run)
 
 type PrepareOptions = {
-  /** The upload day (UK date, YYYY-MM-DD): the stated end must be before it. */
-  today: string;
-  /** Dry run only: plan portfolios without a baseline against this stand-in. Never stored. */
-  standInBaseline?: string;
+  /** The current instant: "today" and the generation-time check are evaluated in IBKR's time zone (ibkrTime.ts). */
+  now: Date;
+  /** Dry run only: plan portfolios without a baseline against the report's end date as a stand-in. Never stored. */
+  standInBaselineAtPeriodEnd?: boolean;
   confirmations?: CoverageConfirmations;
 };
 
-async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, statedPeriod: StatedPeriod, opts: PrepareOptions): Promise<Prepared> {
-  // Period and completeness.
-  if (!validStatedPeriod(statedPeriod)) {
-    return stopped('invalid_period', 'State the period the report was requested for: a start and an end date, start not after end.');
-  }
-  if (!isIsoDate(opts.today)) return stopped('invalid_period', 'The upload day is unknown.');
-  if (statedPeriod.to >= opts.today) {
-    return stopped('period_not_complete',
-      `The stated period ends on ${statedPeriod.to}, which is not before today (${opts.today}). ` +
-      'Only complete days can be imported: request the report for a period ending yesterday or earlier.');
-  }
+async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, opts: PrepareOptions): Promise<Prepared> {
+  if (!(opts.now instanceof Date) || Number.isNaN(opts.now.getTime())) return stopped('invalid_request', 'The current time is unknown.');
 
-  const noActivity = new Set(Array.isArray(opts.confirmations?.noActivity) ? opts.confirmations!.noActivity!.map(String) : []);
+  // Only the account-numbered v2 report is accepted: it is the only one that
+  // identifies each account positively and states its own period.
+  const format = ibkrReportFormatOf(bytes);
+  if (format === 'original') return stopped('original_format_not_accepted', ORIGINAL_FORMAT_MESSAGE);
+  if (format !== 'v2') return stopped('not_v2_report', NOT_V2_MESSAGE);
+
+  // "No activity" is evidenced by IBKR in a v2 report; a user confirmation is never accepted.
+  if (Array.isArray(opts.confirmations?.noActivity) && opts.confirmations!.noActivity!.length > 0) {
+    return stopped('confirmation_not_applicable',
+      'A "no activity" confirmation is not accepted: the report itself lists every account, including any without activity.');
+  }
   const acceptStatedCoverage = opts.confirmations?.acceptStatedCoverage === true;
 
   // Reference data, fail closed (as the CSV import).
@@ -211,18 +245,25 @@ async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, st
   if (!ref.ok) return stopped('reference_data_failed', 'Failed to load reference data. Nothing was imported. Please retry.');
   const { portfolios, assets, aliases } = ref;
 
-  // Account identity: from data only (portfolios.broker_account_ref).
+  // Account identity: from data only (portfolios.broker_account_ref), and
+  // only by IBKR account number. A link holding anything else (such as an
+  // alias) stops the import: an alias cannot tell two accounts apart.
   const ibkr: IbkrPortfolio[] = [];
   for (const p of portfolios) {
     const r = p.broker_account_ref;
     if (typeof r !== 'string' || !r.startsWith(IBKR_REF_PREFIX)) continue;
     const importName = effectiveImportName(p);
     if (!importName) return stopped('invalid_account_map', 'An IBKR portfolio has no import name.');
-    ibkr.push({ id: p.id, name: p.name, importName, alias: r.slice(IBKR_REF_PREFIX.length) });
+    const account = r.slice(IBKR_REF_PREFIX.length);
+    if (!IBKR_ACCOUNT_NUMBER_RE.test(account)) {
+      return stopped('account_ref_not_account_number',
+        `The IBKR link of ${importName} is not an IBKR account number. IBKR reports are imported only for portfolios linked by account number.`);
+    }
+    ibkr.push({ id: p.id, name: p.name, importName, account });
   }
   if (ibkr.length === 0) return stopped('no_ibkr_accounts', 'No portfolio is linked to an IBKR account, so no IBKR report can be imported.');
   ibkr.sort((a, b) => (a.id < b.id ? -1 : 1));
-  const accounts: IbkrAccount[] = ibkr.map((p) => ({ alias: p.alias, portfolio: p.importName }));
+  const accounts: IbkrAccount[] = ibkr.map((p) => ({ alias: p.account, portfolio: p.importName }));
 
   // The accepted adapter, then the report controls.
   let rows: IbkrOutputRow[];
@@ -232,30 +273,46 @@ async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, st
     const parsed = parseIbkrFlexReport(bytes, accounts);
     rows = parsed.rows;
     structure = parsed.structure;
-    // An account without rows is never inferred to be dormant, nor treated
-    // as incomplete because of its age of last activity: the user confirms
-    // it had no activity, or the report is refused as missing its data.
-    const withoutRows = ibkr.filter((p) => structure.expectedAliasesNotObserved.includes(p.alias));
-    const unknown = [...noActivity].filter((id) => !ibkr.some((p) => p.id === id));
-    if (unknown.length > 0) return stopped('invalid_confirmation', 'A "no activity" confirmation names a portfolio that is not linked to an IBKR account.');
-    const contradicted = ibkr.filter((p) => noActivity.has(p.id) && !withoutRows.includes(p));
-    if (contradicted.length > 0) {
-      return stopped('no_activity_contradicted',
-        `${contradicted.map((p) => p.importName).join(', ')} has rows in this report, so it cannot be confirmed as having no activity.`);
+    if (structure.format !== 'v2' || !structure.v2) return stopped('not_v2_report', NOT_V2_MESSAGE);
+    // Every account IBKR lists is linked (the adapter refuses any other) and
+    // is an account number; every linked account must be listed.
+    const listed = structure.v2.accounts.map((a) => a.account);
+    if (listed.some((a) => !IBKR_ACCOUNT_NUMBER_RE.test(a))) {
+      return stopped('account_not_identified', 'The report names an account by something other than an IBKR account number.');
     }
-    const unconfirmed = withoutRows.filter((p) => !noActivity.has(p.id));
-    if (unconfirmed.length > 0) {
-      const missing = stopped('account_missing',
-        `The report has no rows for ${unconfirmed.map((p) => p.importName).join(', ')}. A report must contain every linked IBKR account. ` +
-        'If the account had no activity in the stated period, confirm that explicitly (it is recorded as your confirmation, not as verified). ' +
-        'Otherwise its data is missing: request the combined report for all linked accounts.');
-      if (missing.status === 'stopped') missing.stop.accounts = unconfirmed.map((p) => ({ portfolioId: p.id, portfolio: p.importName }));
-      return missing;
+    const missing = ibkr.filter((p) => !listed.includes(p.account));
+    if (missing.length > 0) {
+      const stop = stopped('account_missing',
+        `The report does not list ${missing.map((p) => p.importName).join(', ')}. A report must list every linked IBKR account ` +
+        '(IBKR lists an account without activity with empty sections). Run the HoldingsHub Export v2 query for all linked accounts.');
+      if (stop.status === 'stopped') stop.stop.accounts = missing.map((p) => ({ portfolioId: p.id, portfolio: p.importName }));
+      return stop;
     }
     controls = checkIbkrControls(bytes, accounts, rows);
   } catch (e) {
     if (e instanceof IbkrReportError) return stopped(e.code, e.message);
     throw e;
+  }
+
+  // Coverage: the report's own period (IBKR's header), evaluated in IBKR's time zone.
+  const header = structure.v2.header;
+  const period: ReportPeriod = { from: header.from, to: header.to };
+  const today = ibkrToday(opts.now);
+  if (period.to >= today) {
+    return stopped('period_not_complete',
+      `The report's period ends on ${period.to}, which is not before today in IBKR's time zone (${today}). ` +
+      'Only complete days can be imported: run the report for a period ending yesterday or earlier.');
+  }
+  const generatedAt = ibkrLocalTimeToInstant(header.generated);
+  if (!generatedAt) return stopped('invalid_report_header', `The report's generation time "${header.generated}" is not a valid time in IBKR's time zone.`);
+  const generatedDate = header.generated.slice(0, 10);
+  if (generatedDate <= period.to) {
+    return stopped('report_generated_too_early',
+      `The report was generated on ${generatedDate}, not after its period's last day (${period.to}), so that day may be incomplete. ` +
+      'Run the report again now.');
+  }
+  if (generatedAt.getTime() > opts.now.getTime()) {
+    return stopped('report_generated_in_future', 'The report states a generation time later than now. It cannot be relied on.');
   }
 
   // The CSV import's own validation, on exactly the text the workbook would save.
@@ -271,32 +328,42 @@ async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, st
     return stopped('rows_not_valid',
       `${invalid.length} row(s) of this report fail the import rules. A broker report is imported whole or not at all.`, invalid);
   }
-  const portfolioIdOfAlias = new Map(ibkr.map((p) => [p.alias, p.id]));
+  const portfolioIdOfAccount = new Map(ibkr.map((p) => [p.account, p.id]));
   for (const c of validation.cleaned) {
-    if (c.portfolio_id !== portfolioIdOfAlias.get(rows[c.rowNum - 2].accountAlias)) {
+    if (c.portfolio_id !== portfolioIdOfAccount.get(rows[c.rowNum - 2].accountAlias)) {
       return stopped('portfolio_mismatch', `${labelOf(c.rowNum)} matched a portfolio other than its account's.`);
     }
   }
-  // Observed activity: information only, never evidence of completeness.
+  // Observed activity: information only, never evidence of completeness. An
+  // account IBKR lists with all five sections empty had no activity, by the
+  // broker's own report.
   const observedActivity: ObservedActivity[] = ibkr.map((p) => {
-    const dates = rows.filter((r) => r.accountAlias === p.alias).map((r) => r.date_time.slice(0, 10)).sort();
-    return { portfolioId: p.id, portfolio: p.importName, rows: dates.length,
+    const dates = rows.filter((r) => r.accountAlias === p.account).map((r) => r.date_time.slice(0, 10)).sort();
+    const listedEmpty = structure.v2!.accounts.some((a) => a.account === p.account && Object.values(a.sections).every((x) => x.rows === 0));
+    return { portfolioId: p.id, portfolio: p.importName, account: shortAccount(p.account), rows: dates.length,
       firstActivity: dates[0] ?? null, lastActivity: dates[dates.length - 1] ?? null,
-      noActivity: dates.length === 0 && noActivity.has(p.id) ? 'user_confirmed' : null };
+      noActivity: listedEmpty ? 'broker_evidenced' : null };
   });
   const coverageRecord: CoverageRecord = {
-    requested: { from: statedPeriod.from, to: statedPeriod.to },
-    source: 'user_stated',
-    verified: false,
-    acceptedThrough: statedPeriod.to,
-    checks: ['stated end is before the upload day', 'every linked account has rows or is confirmed by the user as without activity',
-      'every report line is accounted for', 'FX control (exact decimal)', 'every row inside the stated period'],
+    requested: { from: period.from, to: period.to },
+    source: 'report_metadata',
+    verified: true,
+    acceptedThrough: period.to,
+    checks: ['report header and trailer records complete and consistent (every section count, every account closed, end-of-file record)',
+      'every linked account listed by account number', 'period ends before today in IBKR\'s time zone',
+      'report generated after its period\'s last day, and not in the future',
+      'every report line is accounted for', 'FX control (exact decimal)', 'every row inside the report\'s period'],
+    evidenceScope: COVERAGE_EVIDENCE_SCOPE,
+    report: {
+      format: 'ibkr_flex_v2', queryName: header.queryName, generated: header.generated, generatedTimeZone: IBKR_TIME_ZONE,
+      generatedAtUtc: generatedAt.toISOString(), accounts: structure.v2.accounts.map((a) => shortAccount(a.account)),
+    },
     observedActivity,
     reliesOnStatedCoverage: false,
   };
   if (validation.seenNewTickers.size > 0) {
     return { status: 'needs_assets', portfolios: ibkr, newTickers: [...validation.seenNewTickers].sort(), controls,
-      assets, statedPeriod, coverageRecord };
+      assets, period, coverageRecord };
   }
 
   // Row building, exactly as the CSV confirm builds rows.
@@ -327,20 +394,20 @@ async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, st
   const ctx = await loadPlanContext(sb, userId, portfolioIds, { acceptStatedCoverage });
   const standInBaselines: string[] = [];
   const planPortfolios = ctx.portfolios.map((p) => {
-    if (opts.standInBaseline && !isIsoDate(p.baseline)) {
+    if (opts.standInBaselineAtPeriodEnd && !isIsoDate(p.baseline)) {
       standInBaselines.push(p.portfolioId);
-      return { ...p, baseline: opts.standInBaseline };
+      return { ...p, baseline: period.to };
     }
     return p;
   });
-  const coverage: Coverage = { from: statedPeriod.from, to: statedPeriod.to, completeThrough: coverageRecord.acceptedThrough };
+  const coverage: Coverage = { from: period.from, to: period.to, completeThrough: coverageRecord.acceptedThrough };
   const planInput: PlanInput = { broker: 'IBKR', coverage, rows: reportRows, portfolios: planPortfolios, keysInOtherPortfolios: ctx.keysInOtherPortfolios };
   const res = planWithAcknowledgements(planInput, ctx.acknowledgements);
   // Did this plan need the user's stated coverage to reach the report's start?
   coverageRecord.reliesOnStatedCoverage = acceptStatedCoverage && planPortfolios.some((pp) => isIsoDate(pp.baseline)
-    && statedPeriod.from > addDays(pp.lastCompleteThrough && pp.lastCompleteThrough > pp.baseline! ? pp.lastCompleteThrough : pp.baseline!, 1));
+    && period.from > addDays(pp.lastCompleteThrough && pp.lastCompleteThrough > pp.baseline! ? pp.lastCompleteThrough : pp.baseline!, 1));
   return {
-    status: 'planned', portfolios: ibkr, controls, statedPeriod, coverageRecord, coverage, acceptStatedCoverage, rows: reportRows, tickers,
+    status: 'planned', portfolios: ibkr, controls, period, coverageRecord, coverage, acceptStatedCoverage, rows: reportRows, tickers,
     planInput, acknowledgements: ctx.acknowledgements, plan: res.plan, applied: res.applied.length, notApplied: res.notApplied,
     standInBaselines,
   };
@@ -349,9 +416,9 @@ async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, st
 function present(p: Prepared, mode: IbkrPreview['mode'], report: IbkrPreview['report']): IbkrPreview {
   const base = { mode, runId: null, fingerprint: null, report };
   if (p.status === 'stopped') return { ...base, status: 'stopped', stop: p.stop };
-  const accounts = p.portfolios.map((x) => ({ portfolioId: x.id, portfolio: x.importName }));
+  const accounts = p.portfolios.map((x) => ({ portfolioId: x.id, portfolio: x.importName, account: shortAccount(x.account) }));
   if (p.status === 'needs_assets') {
-    return { ...base, status: 'needs_assets', accounts, statedPeriod: p.statedPeriod, coverage: p.coverageRecord, controls: p.controls };
+    return { ...base, status: 'needs_assets', accounts, period: p.period, coverage: p.coverageRecord, controls: p.controls };
   }
   const nameOf = new Map(p.portfolios.map((x) => [x.id, x.importName]));
   const existingById = new Map(p.planInput.portfolios.flatMap((x) => x.existing).map((t) => [t.id, t]));
@@ -362,7 +429,7 @@ function present(p: Prepared, mode: IbkrPreview['mode'], report: IbkrPreview['re
     runId: real ? randomUUID() : null,
     fingerprint: real ? p.plan.fingerprint : null,
     accounts,
-    statedPeriod: p.statedPeriod,
+    period: p.period,
     coverage: p.coverageRecord,
     controls: p.controls,
     ...(p.standInBaselines.length > 0 ? { standInBaselines: p.standInBaselines.map((id) => ({
@@ -393,7 +460,8 @@ function present(p: Prepared, mode: IbkrPreview['mode'], report: IbkrPreview['re
 
 // ---------------------------------------------------------------- public API
 
-type Common = { supabase: SupabaseClient; userId: string; statedPeriod: StatedPeriod; today: string; confirmations?: CoverageConfirmations };
+/** The period comes from the report itself; `now` is the current instant (day boundaries in IBKR's time zone). */
+type Common = { supabase: SupabaseClient; userId: string; now: Date; confirmations?: CoverageConfirmations };
 
 /**
  * Preview of a report already saved to the protected store (the route stores
@@ -403,7 +471,7 @@ type Common = { supabase: SupabaseClient; userId: string; statedPeriod: StatedPe
 export async function previewIbkrImport(args: Common & {
   report: { bytes: Uint8Array; sha256: string; filename?: string | null };
 }): Promise<IbkrPreview> {
-  const p = await prepare(args.supabase, args.userId, args.report.bytes, args.statedPeriod, { today: args.today, confirmations: args.confirmations });
+  const p = await prepare(args.supabase, args.userId, args.report.bytes, { now: args.now, confirmations: args.confirmations });
   const out = present(p, 'preview', { sha256: args.report.sha256, filename: args.report.filename ?? null });
   if (p.status === 'needs_assets') {
     const { newTickers, omittedNewTickers } = await lookupNewTickers(new Set(p.newTickers));
@@ -437,17 +505,17 @@ export async function confirmIbkrImport(args: Common & {
 }): Promise<RunOutcome & { stop?: Stop }> {
   const stored = await storedReport(args.reportSha256, args.store);
   if ('code' in stored) return { runId: args.runId, status: 'refused', code: stored.code, message: `${stored.message} Nothing was done.`, stop: stored };
-  const p = await prepare(args.supabase, args.userId, stored.bytes, args.statedPeriod, { today: args.today, confirmations: args.confirmations });
+  const p = await prepare(args.supabase, args.userId, stored.bytes, { now: args.now, confirmations: args.confirmations });
   if (p.status !== 'planned') {
     const stop: Stop = p.status === 'stopped' ? p.stop : { code: 'needs_assets', message: 'The report has tickers that are not assets yet.' };
     return { runId: args.runId, status: 'refused', code: stop.code, message: `${stop.message} Nothing was done.`, stop };
   }
   return confirmIngest({
     supabase: args.supabase, userId: args.userId, runId: args.runId, approvedFingerprint: args.approvedFingerprint,
-    origin: 'manual', broker: 'IBKR', coverage: p.coverage, coverageSource: 'user_stated', acceptStatedCoverage: p.acceptStatedCoverage,
+    origin: 'manual', broker: 'IBKR', coverage: p.coverage, coverageSource: 'report_metadata', acceptStatedCoverage: p.acceptStatedCoverage,
     portfolioIds: p.portfolios.map((x) => x.id), rows: p.rows,
     report: { sha256: args.reportSha256, filename: args.filename ?? null, path: stored.path },
-    reconciliation: { statedPeriod: p.statedPeriod, coverage: p.coverageRecord, controls: p.controls },
+    reconciliation: { period: p.period, coverage: p.coverageRecord, controls: p.controls },
   });
 }
 
@@ -460,7 +528,7 @@ export async function acknowledgeIbkrReviewItems(args: Common & {
 }): Promise<AcknowledgementResult> {
   const stored = await storedReport(args.reportSha256, args.store);
   if ('code' in stored) return { status: 'refused', code: stored.code, message: `${stored.message} Nothing was recorded.` };
-  const p = await prepare(args.supabase, args.userId, stored.bytes, args.statedPeriod, { today: args.today, confirmations: args.confirmations });
+  const p = await prepare(args.supabase, args.userId, stored.bytes, { now: args.now, confirmations: args.confirmations });
   if (p.status !== 'planned') {
     return { status: 'refused', code: p.status === 'stopped' ? p.stop.code : 'needs_assets', message: 'The report cannot be planned. Nothing was recorded.' };
   }
@@ -480,7 +548,7 @@ export async function createIbkrAssets(args: Common & {
 }): Promise<{ status: 'created' | 'refused' | 'missing_currency'; code: string | null; message: string; tickers?: string[] }> {
   const stored = await storedReport(args.reportSha256, args.store);
   if ('code' in stored) return { status: 'refused', code: stored.code, message: stored.message };
-  const p = await prepare(args.supabase, args.userId, stored.bytes, args.statedPeriod, { today: args.today, confirmations: args.confirmations });
+  const p = await prepare(args.supabase, args.userId, stored.bytes, { now: args.now, confirmations: args.confirmations });
   if (p.status !== 'needs_assets') return { status: 'refused', code: 'no_new_assets', message: 'This report needs no new assets.' };
   const allowed = new Set(p.newTickers.flatMap((t) => [t, `${t.replace(/\.L$/, '')}.L`]));
   const confirmed = (Array.isArray(args.confirmedTickers) ? args.confirmedTickers : [])
@@ -526,12 +594,11 @@ export function readOnlyClient(sb: SupabaseClient): SupabaseClient {
  * Read-only analysis of a report: the same preparation as a real preview,
  * through a read-only client, with no storage, no run, no run id and no
  * fingerprint. Portfolios without a baseline are planned against a stand-in
- * (the stated end date: nothing counts as new), never stored.
+ * (the report's end date: nothing counts as new), never stored.
  */
 export async function dryRunIbkrImport(args: Common & { bytes: Uint8Array; sha256: string; filename?: string | null }): Promise<IbkrPreview> {
   const sb = readOnlyClient(args.supabase);
-  const p = await prepare(sb, args.userId, args.bytes, args.statedPeriod,
-    { today: args.today, confirmations: args.confirmations, standInBaseline: validStatedPeriod(args.statedPeriod) ? args.statedPeriod.to : undefined });
+  const p = await prepare(sb, args.userId, args.bytes, { now: args.now, confirmations: args.confirmations, standInBaselineAtPeriodEnd: true });
   const out = present(p, 'dry_run_analysis', { sha256: args.sha256, filename: args.filename ?? null });
   // Name the missing tickers (no lookup: a dry run makes no network calls).
   if (p.status === 'needs_assets') {

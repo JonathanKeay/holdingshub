@@ -11,7 +11,7 @@
 // Type-only imports: nothing server-side is bundled into the page.
 
 import type { IbkrPreview } from '@/lib/ingest/ibkrImport';
-import { isIbkrSectionHeaderLine } from '@/lib/ingest/adapters/ibkr';
+import { isIbkrSectionHeaderLine, isIbkrV2HeaderLine } from '@/lib/ingest/adapters/ibkr';
 
 // ---------------------------------------------------------------- report types
 
@@ -25,11 +25,20 @@ export type BrokerFormat = {
   broker: BrokerCode;
   /** Short name used in messages, e.g. "IBKR". */
   brokerName: string;
-  /** Label of the requested-period fields. */
-  periodLabel: string;
-  /** True when a file's first line shows it is this broker's original report. */
+  /** True when a file's first line shows it is a report this type imports. */
   recognise: (firstLine: string) => boolean;
+  /** A report of this broker that the native import does not accept, with the reason and the alternative. */
+  unsupported?: { recognise: (firstLine: string) => boolean; message: string };
 };
+
+/**
+ * Shown for an original-format IBKR report: identity by alias only, so the
+ * native import refuses it (the server says the same). The Excel/CSV route is
+ * unchanged.
+ */
+export const IBKR_ORIGINAL_FORMAT_NOTE =
+  'This is an original-format IBKR Flex report, which identifies accounts by alias only, so it cannot be imported directly. ' +
+  'Use a report from the HoldingsHub Export v2 query, or use the Excel workbook and import its output as a HoldingsHub CSV.';
 export type ReportFormat = CsvFormat | BrokerFormat;
 
 /**
@@ -41,8 +50,9 @@ export type ReportFormat = CsvFormat | BrokerFormat;
 export const REPORT_FORMATS: readonly ReportFormat[] = [
   { id: 'holdingshub_csv', label: 'HoldingsHub CSV', flow: 'csv' },
   {
-    id: 'ibkr_flex', label: 'IBKR Flex report (original)', flow: 'broker', broker: 'IBKR', brokerName: 'IBKR',
-    periodLabel: 'Period you requested from IBKR', recognise: isIbkrSectionHeaderLine,
+    id: 'ibkr_flex', label: 'IBKR Flex report (HoldingsHub Export v2)', flow: 'broker', broker: 'IBKR', brokerName: 'IBKR',
+    recognise: isIbkrV2HeaderLine,
+    unsupported: { recognise: isIbkrSectionHeaderLine, message: IBKR_ORIGINAL_FORMAT_NOTE },
   },
 ];
 
@@ -73,17 +83,24 @@ export function recogniseBrokerReport(firstLine: string): BrokerFormat | null {
 export function csvAdvisory(firstLine: string | null): string | null {
   if (firstLine === null) return null;
   const f = recogniseBrokerReport(firstLine);
-  return f
-    ? `This file looks like an original ${f.brokerName} report. To import it directly, choose "${f.label}" as the report type. ` +
-      'Previewing it as a HoldingsHub CSV is still possible.'
-    : null;
+  if (f) {
+    return `This file looks like an original ${f.brokerName} report. To import it directly, choose "${f.label}" as the report type. ` +
+      'Previewing it as a HoldingsHub CSV is still possible.';
+  }
+  for (const b of REPORT_FORMATS) {
+    if (b.flow === 'broker' && b.unsupported?.recognise(firstLine)) {
+      return `This file looks like an original ${b.brokerName} report. ${b.unsupported.message} Previewing it as a HoldingsHub CSV is still possible.`;
+    }
+  }
+  return null;
 }
 
 /** For a broker type: null when the file can be previewed, otherwise why not. */
 export function brokerFileProblem(format: BrokerFormat, firstLine: string | null): string | null {
   if (firstLine === null) return null;
   if (format.recognise(firstLine)) return null;
-  return `This file does not start like an original ${format.brokerName} report, so it cannot be previewed as one. ` +
+  if (format.unsupported?.recognise(firstLine)) return format.unsupported.message;
+  return `This file does not start like a ${format.label}, so it cannot be previewed as one. ` +
     'For a HoldingsHub CSV (including the Excel workbook output), choose "HoldingsHub CSV" as the report type.';
 }
 
@@ -110,16 +127,16 @@ export const OUTCOME_GROUPS: { outcome: Outcome; label: string; hint: string }[]
 ];
 
 const REASONS: Record<string, string> = {
-  invalid_coverage: 'the requested period is not valid',
+  invalid_coverage: 'the report\'s period is not valid',
   invalid_broker: 'the report has no recognised broker',
   invalid_row: 'the row is not valid',
   unknown_portfolio: 'the portfolio is not part of this import',
   missing_baseline: 'the portfolio has no import baseline',
-  outside_period: 'the row is outside the requested period',
+  outside_period: 'the row is outside the report\'s period',
   duplicate_id_in_report: 'the same broker ID appears more than once in this report',
   id_in_other_portfolio: 'this broker ID is already recorded in another portfolio',
   conflicting_record: 'a transaction with this broker ID exists with different values',
-  after_complete_through: 'after the end of the requested period',
+  after_complete_through: 'after the end of the report\'s period',
   fxm_not_final: 'the FX movement for this day is not final yet',
   fxm_total_changed: 'the FX total for an already imported day has changed',
   ambiguous_match: 'it matches more than one existing transaction',
@@ -141,7 +158,7 @@ const ISSUES: Record<string, string> = {
   missing_baseline: 'No import baseline is set',
   coverage_unverified: 'Relies on earlier stated periods',
   coverage_gap: 'Gap in coverage',
-  invalid_coverage: 'Requested period not valid',
+  invalid_coverage: 'Report period not valid',
   duplicate_portfolio: 'Portfolio listed twice',
   invalid_existing_data: 'Existing data cannot be planned',
   invalid_broker: 'Broker not recognised',
@@ -154,6 +171,7 @@ export function issueTitle(code: string): string {
 /** Stop codes shown with a plain title; the server's message follows. */
 export function stopTitle(code: string): string {
   if (code === 'account_missing') return 'An account is missing from the report';
+  if (code === 'original_format_not_accepted') return 'Original-format IBKR report';
   if (code === 'needs_assets') return 'New assets needed';
   if (code.startsWith('IBKR.')) return 'The report could not be read safely';
   return 'The report was refused';
@@ -250,6 +268,7 @@ export type PendingRun = {
   broker: BrokerCode;
   runId: string;
   sha256: string;
+  /** The report's period, for display only (the server takes it from the stored report). */
   from: string;
   to: string;
   fingerprint: string;
@@ -299,7 +318,7 @@ export function parsePendingRun(raw: string | null): PendingRun | null {
 /** The confirm request body: identical for the first attempt and every retry. */
 export function confirmBody(p: PendingRun) {
   return {
-    sha256: p.sha256, from: p.from, to: p.to, fingerprint: p.fingerprint, runId: p.runId, filename: p.filename,
+    sha256: p.sha256, fingerprint: p.fingerprint, runId: p.runId, filename: p.filename,
     noActivity: p.noActivity, acceptStatedCoverage: p.acceptStatedCoverage,
   };
 }
@@ -336,7 +355,7 @@ function countLine(raw: unknown): string | null {
   return parts.length > 0 ? `${parts.join(', ')}.` : null;
 }
 
-const COVERAGE_NOTE = 'Coverage is recorded as stated by you. It is not verified.';
+const COVERAGE_NOTE = 'Coverage is recorded from the period in IBKR\'s report header. This does not authenticate the file and is not a financial reconciliation.';
 const SAME_RUN = 'This repeats the same confirmation with the same run id, so nothing can be imported twice.';
 
 /**
