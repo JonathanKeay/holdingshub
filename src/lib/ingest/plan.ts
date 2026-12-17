@@ -87,8 +87,19 @@ export type PortfolioContext = {
   portfolioId: string;
   /** Last date proven equal to the broker (§3). Required. */
   baseline: string | null;
-  /** Complete-through date of the last successful run; null if none yet. */
+  /**
+   * VERIFIED complete-through date: the last successful run whose covered
+   * period came from broker evidence (§5); null if none yet. A user-stated
+   * period never sets it. Gaps are measured from it (or the baseline).
+   */
   lastCompleteThrough: string | null;
+  /**
+   * Accepted complete-through date including user-stated periods (not
+   * verified). Only used when acceptStatedCoverage is true: the user has
+   * explicitly confirmed relying on those stated periods for this run.
+   */
+  statedCompleteThrough?: string | null;
+  acceptStatedCoverage?: boolean;
   /** Every transaction of this portfolio. */
   existing: ExistingTransaction[];
   /** Acknowledged ("handled manually") keys: report keys, or `existing:<transaction id>`. */
@@ -400,7 +411,8 @@ export function planIngest(input: PlanInput): IngestPlan {
       hardStops.push({ code: 'missing_baseline', portfolio_id: p.portfolioId,
         detail: 'This portfolio has no verified ingest baseline.' });
     }
-    if (p.lastCompleteThrough !== null && !isIsoDate(p.lastCompleteThrough)) {
+    if ((p.lastCompleteThrough !== null && !isIsoDate(p.lastCompleteThrough))
+      || (p.statedCompleteThrough != null && !isIsoDate(p.statedCompleteThrough))) {
       hardStops.push({ code: 'invalid_existing_data', portfolio_id: p.portfolioId,
         detail: 'The last complete-through date is not a plain date.' });
     }
@@ -707,10 +719,23 @@ export function planIngest(input: PlanInput): IngestPlan {
   if (coverageOk) {
     for (const ctx of contexts.values()) {
       if (!isIsoDate(ctx.baseline)) continue;
+      // Measured from VERIFIED coverage only: a user-stated period can never
+      // hide a gap. Earlier user-stated periods count only when the user has
+      // explicitly accepted relying on them for this run.
       const ref = ctx.lastCompleteThrough && ctx.lastCompleteThrough > ctx.baseline ? ctx.lastCompleteThrough : ctx.baseline;
-      if (coverage.from > addDays(ref, 1)) {
+      const stated = ctx.statedCompleteThrough && ctx.statedCompleteThrough > ref ? ctx.statedCompleteThrough : null;
+      if (coverage.from <= addDays(ref, 1)) continue;
+      if (stated && coverage.from <= addDays(stated, 1)) {
+        // Only earlier USER-STATED periods reach this report's start. They
+        // may be relied on only by the user's explicit confirmation.
+        if (ctx.acceptStatedCoverage) continue;
+        holds.push({ code: 'coverage_unverified', portfolio_id: ctx.portfolioId,
+          detail: `The report starts ${coverage.from}. Coverage is verified only through ${ref}; earlier imports state coverage through ${stated}, ` +
+            `but a stated period is not verified. Confirm explicitly that you rely on those stated periods, or use a report starting on or before ${addDays(ref, 1)}.` });
+      } else {
         holds.push({ code: 'coverage_gap', portfolio_id: ctx.portfolioId,
-          detail: `The report starts ${coverage.from}, but HoldingsHub is complete only through ${ref}; days in between would be missed.` });
+          detail: `The report starts ${coverage.from}, but HoldingsHub is complete only through ${stated ?? ref}` +
+            `${stated ? ` (stated; verified only through ${ref})` : ''}; days in between would be missed.` });
       }
     }
   }
@@ -790,7 +815,9 @@ function fingerprintOf(
     status,
     coverage: input.coverage ?? null,
     portfolios: [...input.portfolios]
-      .map((p) => ({ id: p.portfolioId, baseline: p.baseline, lastCompleteThrough: p.lastCompleteThrough }))
+      .map((p) => ({ id: p.portfolioId, baseline: p.baseline, lastCompleteThrough: p.lastCompleteThrough,
+        ...(p.statedCompleteThrough != null ? { statedCompleteThrough: p.statedCompleteThrough } : {}),
+        ...(p.acceptStatedCoverage ? { acceptStatedCoverage: true } : {}) }))
       .sort((a, b) => cmpStr(a.id, b.id)),
     rows: rowEntries,
     insertOrder: newRows.map((r) => [r.portfolio_id, r.source_key]),

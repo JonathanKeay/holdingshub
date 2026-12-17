@@ -475,6 +475,23 @@ describe('coverage', () => {
     expect(planIngest(input([r], cov('2026-03-31', '2026-03-07'))).holds.map((h) => h.code)).toEqual(['coverage_gap']);
   });
 
+  it('a gap bridged only by user-stated coverage holds until the user explicitly relies on it (amendment 2026-12-17)', () => {
+    const r = rr({ key: 'T:1', date: '2026-03-20' });
+    // Verified through the baseline (03-05); earlier user-stated runs reach 03-14.
+    const stated = { lastCompleteThrough: null, statedCompleteThrough: '2026-03-14' };
+    const held = planIngest(input([r], cov('2026-03-31', '2026-03-15'), stated));
+    expect(held.holds.map((h) => h.code)).toEqual(['coverage_unverified']);
+    expect(held.status).toBe('held');
+    const relied = planIngest(input([r], cov('2026-03-31', '2026-03-15'), { ...stated, acceptStatedCoverage: true }));
+    expect(relied.holds).toEqual([]);
+    expect(relied.fingerprint).not.toBe(held.fingerprint); // the reliance is part of the approved plan
+    // Beyond even the stated coverage: a real gap, which no confirmation bridges.
+    const beyond = planIngest(input([r], cov('2026-03-31', '2026-03-17'), { ...stated, acceptStatedCoverage: true }));
+    expect(beyond.holds.map((h) => h.code)).toEqual(['coverage_gap']);
+    // Verified coverage needs no confirmation.
+    expect(planIngest(input([r], cov('2026-03-31', '2026-03-15'), { lastCompleteThrough: '2026-03-14' })).holds).toEqual([]);
+  });
+
   it('a portfolio without a baseline blocks the run', () => {
     const plan = planIngest(input([rr({ key: 'T:1' })], {}, { baseline: null }));
     expect(plan.status).toBe('blocked');

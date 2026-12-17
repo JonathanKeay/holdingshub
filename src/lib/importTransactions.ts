@@ -257,25 +257,9 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
   // Parse CSV
   let records: any[] = [];
   try {
-    records = parse(csvText, {
-      columns: true,
-      skip_empty_lines: true,
-      trim: true,
-    });
+    records = parseImportCsv(csvText);
   } catch {
     return respond(safe({ message: 'Failed to parse CSV' }), { status: 400 });
-  }
-
-  // Header lookup helper (case/space-insensitive)
-  function getField(row: Record<string, any>, name: string) {
-    const key = Object.keys(row).find(k => (k || '').toString().trim().toLowerCase() === name);
-    return key ? row[key] : undefined;
-  }
-
-  // Sanitize numeric input (strip currency symbols, commas, NBSP)
-  function cleanNumberString(v: any) {
-    if (v == null) return v;
-    return v.toString().trim().replace(/[\u00A0\s,£$€¥]/g, '') || '';
   }
 
   // Fetch portfolios (uses base_currency), assets (include status if you want to block inactive),
@@ -333,113 +317,16 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
     normalized: normalizeNameForLookup(p.name),
   }));
 
-  const cleaned: Array<{ raw: any; portfolio_id: string; asset_id: string | null; rowNum: number }> = [];
-  const errors: any[] = [];
-  // C16: 'GBP' cash placeholder rows are ignored, not rejected. Recorded
-  // only so the confirm-stage success response can report them.
-  const ignoredRows: { row: number; reason: string }[] = [];
-  // C17: SPL rows with a ratio <= 0 (also in `errors`). Any at confirm
-  // aborts the whole import before anything is written.
-  const invalidSplitRows: { row: number; ticker: string; reason: string }[] = [];
-  const seenNewTickers = new Set<string>();
-
-  // Validate + normalize input rows
+  // Validation of every row (moved verbatim into validateImportRecords in
+  // ingestion step 2, batch 2c, so native broker reports reuse it unchanged).
+  let validation: ImportValidation;
   try {
-    for (let i = 0; i < records.length; i++) {
-      const row = records[i];
-      const rowNum = i + 2;
-
-      const tickerRaw = getField(row, 'ticker') ?? getField(row, 'symbol') ?? '';
-      const ticker = normalizeTicker(tickerRaw);
-      if (ticker === 'GBP') { // ignore cash placeholder rows if they exist
-        ignoredRows.push({ row: rowNum, reason: "'GBP' cash placeholder row; ignored, not imported." });
-        continue;
-      }
-
-      // Normalization: read cash_value header only (remove fallback to settle_value)
-      const normalized = {
-        portfolio: (getField(row, 'portfolio') ?? '').toString().trim(),
-        ticker,
-        transaction_type: (getField(row, 'transaction_type') ?? getField(row, 'type') ?? '').toString(),
-        date_time: getField(row, 'date_time') ?? getField(row, 'date') ?? '',
-        quantity: cleanNumberString(getField(row, 'quantity') ?? ''),
-        price: cleanNumberString(getField(row, 'price') ?? ''),
-        fee: cleanNumberString(getField(row, 'fee') ?? ''),
-        fxrate: cleanNumberString(getField(row, 'fxrate') ?? ''),
-        // only accept explicit cash_value header now
-        cash_value: cleanNumberString(getField(row, 'cash_value') ?? ''),
-        notes: getField(row, 'notes') ?? '',
-      };
-
-      const result = transactionSchema.safeParse(normalized);
-      if (!result.success) {
-        errors.push({ row: rowNum, issues: result.error.issues });
-        continue;
-      }
-
-      const parsed = result.data;
-
-      // C18: exact match on the portfolio's one effective import name,
-      // ignoring only surrounding whitespace and letter case. No
-      // substring/prefix/similar-name fallback. See
-      // src/lib/portfolioNameMatch.ts.
-      const nameMatch = matchPortfolioByName(parsed.portfolio, portfoliosByName);
-      if (nameMatch.status === 'none') {
-        errors.push({ row: rowNum, issues: [{ message: `No matching portfolio for '${normalized.portfolio}'` }] });
-        continue;
-      }
-      if (nameMatch.status === 'ambiguous') {
-        errors.push({ row: rowNum, issues: [{ message: `Portfolio name '${normalized.portfolio}' matches more than one of your portfolios; rename them so each name is unique` }] });
-        continue;
-      }
-      const portfolioMatch = nameMatch.portfolio;
-
-      // C17: an SPL ratio (the CSV quantity) must be > 0. Reported as an
-      // invalid row at preview; at confirm it refuses the whole import
-      // before any write, because importing later rows without the split
-      // would misstate the holding.
-      if (canonicalizeType(parsed.transaction_type) === 'SPL' && !(Number(parsed.quantity) > 0)) {
-        errors.push({ row: rowNum, issues: [{ message: SPL_RATIO_REASON }] });
-        invalidSplitRows.push({ row: rowNum, ticker, reason: SPL_RATIO_REASON });
-        continue;
-      }
-
-      // C3: a negative DIV/INT/DEP is reported as an invalid row at preview
-      // and dropped (reported in rejectedRows) at confirm; other rows still
-      // import. See NO_NEGATIVE_CASH_TYPES.
-      const canonicalType = canonicalizeType(parsed.transaction_type);
-      if (NO_NEGATIVE_CASH_TYPES.has(canonicalType) && parsed.cash_value != null && parsed.cash_value < 0) {
-        errors.push({ row: rowNum, issues: [{ message: negativeCashReason(canonicalType, parsed.cash_value) }] });
-        continue;
-      }
-
-      // C4: a FEE on a non-CASH.* ticker is rejected the same way as C3
-      // (invalid at preview, rejectedRows at confirm, other rows import).
-      if (canonicalType === 'FEE' && !isCashTicker(ticker)) {
-        errors.push({ row: rowNum, issues: [{ message: securityFeeReason(ticker) }] });
-        continue;
-      }
-
-      // Resolution order: exact ticker/resolved_ticker match (incl. the
-      // .L toggle tolerance), then an explicit asset_aliases entry, then
-      // "potentially new". See src/lib/assetResolution.ts.
-      const matchedAsset = resolveImportTicker(ticker, assets ?? [], aliases);
-      if (!matchedAsset) {
-        // mark new tickers for lookup/insert; don't reject rows based on DB asset.status
-        seenNewTickers.add(ticker);
-      }
-
-      cleaned.push({
-        raw: parsed,
-        portfolio_id: portfolioMatch.id as string,
-        asset_id: matchedAsset?.id ?? null,
-        rowNum,
-      });
-    }
+    validation = validateImportRecords(records, portfoliosByName, assets ?? [], aliases);
   } catch (err: any) {
     console.error('Cleaning loop error:', err);
     return respond(safe({ message: 'Server error during import', error: String(err) }), { status: 500 });
   }
+  const { cleaned, errors, ignoredRows, invalidSplitRows, seenNewTickers } = validation;
 
   // Map portfolios by id with base_currency exposed as `currency`
   const portfoliosById = Object.fromEntries(
@@ -454,32 +341,7 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
 
   // -------- Preview stage --------
   if (stage === 'preview') {
-    const MAX_LOOKUPS = 20;
-    const PER_LOOKUP_TIMEOUT_MS = 3000;
-
-    const { toLookup: tickersToLookup, omitted: omittedNewTickers } = splitTickersForLookup(
-      Array.from(seenNewTickers),
-      MAX_LOOKUPS
-    );
-    const newTickers = await Promise.all(
-      tickersToLookup.map(async (t) => {
-        try {
-          const meta = await withTimeout(fetchTickerMeta(t), PER_LOOKUP_TIMEOUT_MS);
-          return {
-            ticker: meta.ticker,
-            name: meta.name,
-            currency: meta.currency,
-            price_multiplier: meta.price_multiplier,
-            // Automatic lookup didn't return a currency — this ticker is
-            // genuinely new and needs manual currency entry before it can
-            // be confirmed. See src/lib/manualAssetMetadata.ts.
-            needsManualCurrency: !meta.currency,
-          };
-        } catch {
-          return { ticker: t, name: null, currency: null, price_multiplier: 1, needsManualCurrency: true };
-        }
-      })
-    );
+    const { newTickers, omittedNewTickers } = await lookupNewTickers(seenNewTickers);
 
     // Batch 5: duplicate warnings (preview only shows them; which rows import
     // is unchanged). Fails closed: no preview without the check.
@@ -599,32 +461,11 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
     }
   }
 
-  // De-duplicated, and excludes any ticker that already exists as an
-  // asset by the time this confirm request runs (e.g. created by another
-  // import, or another confirm of this same import, between preview and
-  // now) — this is what stops a duplicate asset row being created for the
-  // same ticker.
-  const normalizedConfirmed = filterTickersNeedingCreation(
-    (confirmedTickers ?? []).map(normalizeTicker).filter((t) => t && t !== 'GBP'),
-    assets ?? []
-  );
-
-  // Ensure we have metadata for new assets and currency is present.
-  // Automatic lookup is always attempted first and always preferred when
-  // it returns a currency — manual metadata is only ever used as a
-  // fallback. If a VALID manual currency is already present for a ticker
-  // (only possible once preview has already told the user automatic
-  // lookup found nothing), the automatic lookup is skipped for that
-  // ticker: its result could never be used over an already-valid manual
-  // currency. See src/lib/confirmTickerMetaResolution.ts.
-  const resolvedMetas: ResolvedNewAssetMeta[] = await Promise.all(
-    normalizedConfirmed.map((t) => resolveConfirmTickerMeta(t, manualTickerMetadata[t], fetchTickerMeta))
-  );
-
-  const missing = resolvedMetas.filter(
-    (m): m is Extract<ResolvedNewAssetMeta, { status: 'missing' }> => m.status === 'missing'
-  );
-  if (missing.length > 0) {
+  // Asset creation (moved verbatim into createConfirmedAssets in ingestion
+  // step 2, batch 2c, so native broker imports reuse it unchanged).
+  const creation = await createConfirmedAssets(supabase, confirmedTickers, manualTickerMetadata, assets ?? []);
+  if (creation.status === 'missing') {
+    const missing = creation.missing;
     return respond(
       safe({
         message: 'Missing currency for new tickers',
@@ -634,46 +475,7 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
       { status: 400 }
     );
   }
-  const tickerMetas = resolvedMetas.filter(
-    (m): m is Extract<ResolvedNewAssetMeta, { status: 'ok' }> => m.status === 'ok'
-  );
-
-  // Insert brand new assets
-  await Promise.all(
-    tickerMetas.map(async (meta) => {
-      if (meta.ticker === 'GBP') return null;
-      const { data: insertedAsset, error } = await supabase
-        .from('assets')
-        .insert({
-          ticker: meta.ticker,
-          name: meta.name,
-          currency: meta.currency,
-          price_multiplier: meta.price_multiplier,
-        })
-        .select('id')
-        .single();
-      if (error) {
-        console.error('Asset insert error:', meta.ticker, error);
-        return null;
-      }
-
-      // Best-effort corporate-domain enrichment (see
-      // src/lib/newAssetDomainEnrichment.ts) — removes the previously-
-      // manual "go into Supabase and set the domain" step for a
-      // genuinely new asset. Capped at DOMAIN_DISCOVERY_TIMEOUT_MS and
-      // wrapped so a failure here can NEVER fail this insert or the
-      // overall import: the asset above is already committed.
-      if (insertedAsset?.id) {
-        await withTimeout(
-          enrichNewAssetDomain(supabase, insertedAsset.id, meta.ticker, fetchCompanyWeburlFromFinnhub),
-          DOMAIN_DISCOVERY_TIMEOUT_MS
-        ).catch((err) => {
-          console.warn(`Domain enrichment skipped for ${meta.ticker}:`, err instanceof Error ? err.message : err);
-        });
-      }
-      return null;
-    })
-  );
+  const tickerMetas = creation.tickerMetas;
 
   // Refresh assets map
   const { data: updatedAssets } = await supabase.from('assets').select('id, ticker, currency, resolved_ticker');
@@ -863,7 +665,281 @@ export async function importTransactionsCsv(input: ImportTransactionsInput): Pro
 
 // ---------- Shared by both stages (Batch 5) ----------
 
-type CleanedRow = { raw: any; portfolio_id: string; asset_id: string | null; rowNum: number };
+// Header lookup helper (case/space-insensitive)
+function getField(row: Record<string, any>, name: string) {
+  const key = Object.keys(row).find(k => (k || '').toString().trim().toLowerCase() === name);
+  return key ? row[key] : undefined;
+}
+
+// Sanitize numeric input (strip currency symbols, commas, NBSP)
+function cleanNumberString(v: any) {
+  if (v == null) return v;
+  return v.toString().trim().replace(/[\u00A0\s,£$€¥]/g, '') || '';
+}
+
+
+/**
+ * The CSV text as records (moved verbatim out of importTransactionsCsv in
+ * ingestion step 2, batch 2c; no behaviour change). Throws when the text is not
+ * valid CSV.
+ */
+export function parseImportCsv(csvText: string): any[] {
+  return parse(csvText, {
+    columns: true,
+    skip_empty_lines: true,
+    trim: true,
+  });
+}
+
+/** What validateImportRecords returns: the rows that passed, and every row that did not, with its reason. */
+export type ImportValidation = {
+  cleaned: CleanedRow[];
+  errors: any[];
+  ignoredRows: { row: number; reason: string }[];
+  invalidSplitRows: { row: number; ticker: string; reason: string }[];
+  seenNewTickers: Set<string>;
+};
+
+/**
+ * The CSV import's row validation (moved verbatim out of importTransactionsCsv
+ * in ingestion step 2, batch 2c; no behaviour change): the row schema, C18
+ * portfolio matching, C17, C3, C4, the C16 'GBP' placeholder rule and asset
+ * resolution. `records` are csv-parse records (columns: true). Throws only on
+ * an unexpected error, which the caller reports as before.
+ */
+export function validateImportRecords(
+  records: any[],
+  portfoliosByName: Map<string, any[]>,
+  assets: ImportAsset[],
+  aliases: ImportAssetAlias[]
+): ImportValidation {
+  const cleaned: Array<{ raw: any; portfolio_id: string; asset_id: string | null; rowNum: number }> = [];
+  const errors: any[] = [];
+  // C16: 'GBP' cash placeholder rows are ignored, not rejected. Recorded
+  // only so the confirm-stage success response can report them.
+  const ignoredRows: { row: number; reason: string }[] = [];
+  // C17: SPL rows with a ratio <= 0 (also in `errors`). Any at confirm
+  // aborts the whole import before anything is written.
+  const invalidSplitRows: { row: number; ticker: string; reason: string }[] = [];
+  const seenNewTickers = new Set<string>();
+
+  // Validate + normalize input rows
+  for (let i = 0; i < records.length; i++) {
+    const row = records[i];
+    const rowNum = i + 2;
+
+    const tickerRaw = getField(row, 'ticker') ?? getField(row, 'symbol') ?? '';
+    const ticker = normalizeTicker(tickerRaw);
+    if (ticker === 'GBP') { // ignore cash placeholder rows if they exist
+      ignoredRows.push({ row: rowNum, reason: "'GBP' cash placeholder row; ignored, not imported." });
+      continue;
+    }
+
+    // Normalization: read cash_value header only (remove fallback to settle_value)
+    const normalized = {
+      portfolio: (getField(row, 'portfolio') ?? '').toString().trim(),
+      ticker,
+      transaction_type: (getField(row, 'transaction_type') ?? getField(row, 'type') ?? '').toString(),
+      date_time: getField(row, 'date_time') ?? getField(row, 'date') ?? '',
+      quantity: cleanNumberString(getField(row, 'quantity') ?? ''),
+      price: cleanNumberString(getField(row, 'price') ?? ''),
+      fee: cleanNumberString(getField(row, 'fee') ?? ''),
+      fxrate: cleanNumberString(getField(row, 'fxrate') ?? ''),
+      // only accept explicit cash_value header now
+      cash_value: cleanNumberString(getField(row, 'cash_value') ?? ''),
+      notes: getField(row, 'notes') ?? '',
+    };
+
+    const result = transactionSchema.safeParse(normalized);
+    if (!result.success) {
+      errors.push({ row: rowNum, issues: result.error.issues });
+      continue;
+    }
+
+    const parsed = result.data;
+
+    // C18: exact match on the portfolio's one effective import name,
+    // ignoring only surrounding whitespace and letter case. No
+    // substring/prefix/similar-name fallback. See
+    // src/lib/portfolioNameMatch.ts.
+    const nameMatch = matchPortfolioByName(parsed.portfolio, portfoliosByName);
+    if (nameMatch.status === 'none') {
+      errors.push({ row: rowNum, issues: [{ message: `No matching portfolio for '${normalized.portfolio}'` }] });
+      continue;
+    }
+    if (nameMatch.status === 'ambiguous') {
+      errors.push({ row: rowNum, issues: [{ message: `Portfolio name '${normalized.portfolio}' matches more than one of your portfolios; rename them so each name is unique` }] });
+      continue;
+    }
+    const portfolioMatch = nameMatch.portfolio;
+
+    // C17: an SPL ratio (the CSV quantity) must be > 0. Reported as an
+    // invalid row at preview; at confirm it refuses the whole import
+    // before any write, because importing later rows without the split
+    // would misstate the holding.
+    if (canonicalizeType(parsed.transaction_type) === 'SPL' && !(Number(parsed.quantity) > 0)) {
+      errors.push({ row: rowNum, issues: [{ message: SPL_RATIO_REASON }] });
+      invalidSplitRows.push({ row: rowNum, ticker, reason: SPL_RATIO_REASON });
+      continue;
+    }
+
+    // C3: a negative DIV/INT/DEP is reported as an invalid row at preview
+    // and dropped (reported in rejectedRows) at confirm; other rows still
+    // import. See NO_NEGATIVE_CASH_TYPES.
+    const canonicalType = canonicalizeType(parsed.transaction_type);
+    if (NO_NEGATIVE_CASH_TYPES.has(canonicalType) && parsed.cash_value != null && parsed.cash_value < 0) {
+      errors.push({ row: rowNum, issues: [{ message: negativeCashReason(canonicalType, parsed.cash_value) }] });
+      continue;
+    }
+
+    // C4: a FEE on a non-CASH.* ticker is rejected the same way as C3
+    // (invalid at preview, rejectedRows at confirm, other rows import).
+    if (canonicalType === 'FEE' && !isCashTicker(ticker)) {
+      errors.push({ row: rowNum, issues: [{ message: securityFeeReason(ticker) }] });
+      continue;
+    }
+
+    // Resolution order: exact ticker/resolved_ticker match (incl. the
+    // .L toggle tolerance), then an explicit asset_aliases entry, then
+    // "potentially new". See src/lib/assetResolution.ts.
+    const matchedAsset = resolveImportTicker(ticker, assets ?? [], aliases);
+    if (!matchedAsset) {
+      // mark new tickers for lookup/insert; don't reject rows based on DB asset.status
+      seenNewTickers.add(ticker);
+    }
+
+    cleaned.push({
+      raw: parsed,
+      portfolio_id: portfolioMatch.id as string,
+      asset_id: matchedAsset?.id ?? null,
+      rowNum,
+    });
+  }
+  return { cleaned, errors, ignoredRows, invalidSplitRows, seenNewTickers };
+}
+
+/**
+ * The preview's automatic lookup of new tickers (moved verbatim out of
+ * importTransactionsCsv in ingestion step 2, batch 2c; no behaviour change):
+ * at most 20 lookups, 3 s each; the rest are returned as omitted.
+ */
+export async function lookupNewTickers(seenNewTickers: Set<string>) {
+  const MAX_LOOKUPS = 20;
+  const PER_LOOKUP_TIMEOUT_MS = 3000;
+
+  const { toLookup: tickersToLookup, omitted: omittedNewTickers } = splitTickersForLookup(
+    Array.from(seenNewTickers),
+    MAX_LOOKUPS
+  );
+  const newTickers = await Promise.all(
+    tickersToLookup.map(async (t) => {
+      try {
+        const meta = await withTimeout(fetchTickerMeta(t), PER_LOOKUP_TIMEOUT_MS);
+        return {
+          ticker: meta.ticker,
+          name: meta.name,
+          currency: meta.currency,
+          price_multiplier: meta.price_multiplier,
+          // Automatic lookup didn't return a currency — this ticker is
+          // genuinely new and needs manual currency entry before it can
+          // be confirmed. See src/lib/manualAssetMetadata.ts.
+          needsManualCurrency: !meta.currency,
+        };
+      } catch {
+        return { ticker: t, name: null, currency: null, price_multiplier: 1, needsManualCurrency: true };
+      }
+    })
+  );
+  return { newTickers, omittedNewTickers };
+}
+
+/**
+ * Creates the confirmed new assets (moved verbatim out of importTransactionsCsv
+ * in ingestion step 2, batch 2c; no behaviour change): de-duplicates and skips
+ * tickers that already exist, prefers the automatic lookup over manual metadata,
+ * stops when any currency is missing (nothing created), then inserts each asset
+ * with best-effort domain enrichment.
+ */
+export async function createConfirmedAssets(
+  supabase: SupabaseClient,
+  confirmedTickers: any[],
+  manualTickerMetadata: Record<string, ManualTickerMetadata>,
+  assets: ImportAsset[]
+): Promise<
+  | { status: 'missing'; missing: Extract<ResolvedNewAssetMeta, { status: 'missing' }>[] }
+  | { status: 'ok'; tickerMetas: Extract<ResolvedNewAssetMeta, { status: 'ok' }>[] }
+> {
+  // De-duplicated, and excludes any ticker that already exists as an
+  // asset by the time this confirm request runs (e.g. created by another
+  // import, or another confirm of this same import, between preview and
+  // now) — this is what stops a duplicate asset row being created for the
+  // same ticker.
+  const normalizedConfirmed = filterTickersNeedingCreation(
+    (confirmedTickers ?? []).map(normalizeTicker).filter((t) => t && t !== 'GBP'),
+    assets ?? []
+  );
+
+  // Ensure we have metadata for new assets and currency is present.
+  // Automatic lookup is always attempted first and always preferred when
+  // it returns a currency — manual metadata is only ever used as a
+  // fallback. If a VALID manual currency is already present for a ticker
+  // (only possible once preview has already told the user automatic
+  // lookup found nothing), the automatic lookup is skipped for that
+  // ticker: its result could never be used over an already-valid manual
+  // currency. See src/lib/confirmTickerMetaResolution.ts.
+  const resolvedMetas: ResolvedNewAssetMeta[] = await Promise.all(
+    normalizedConfirmed.map((t) => resolveConfirmTickerMeta(t, manualTickerMetadata[t], fetchTickerMeta))
+  );
+
+  const missing = resolvedMetas.filter(
+    (m): m is Extract<ResolvedNewAssetMeta, { status: 'missing' }> => m.status === 'missing'
+  );
+  if (missing.length > 0) return { status: 'missing', missing };
+  const tickerMetas = resolvedMetas.filter(
+    (m): m is Extract<ResolvedNewAssetMeta, { status: 'ok' }> => m.status === 'ok'
+  );
+
+  // Insert brand new assets
+  await Promise.all(
+    tickerMetas.map(async (meta) => {
+      if (meta.ticker === 'GBP') return null;
+      const { data: insertedAsset, error } = await supabase
+        .from('assets')
+        .insert({
+          ticker: meta.ticker,
+          name: meta.name,
+          currency: meta.currency,
+          price_multiplier: meta.price_multiplier,
+        })
+        .select('id')
+        .single();
+      if (error) {
+        console.error('Asset insert error:', meta.ticker, error);
+        return null;
+      }
+
+      // Best-effort corporate-domain enrichment (see
+      // src/lib/newAssetDomainEnrichment.ts) — removes the previously-
+      // manual "go into Supabase and set the domain" step for a
+      // genuinely new asset. Capped at DOMAIN_DISCOVERY_TIMEOUT_MS and
+      // wrapped so a failure here can NEVER fail this insert or the
+      // overall import: the asset above is already committed.
+      if (insertedAsset?.id) {
+        await withTimeout(
+          enrichNewAssetDomain(supabase, insertedAsset.id, meta.ticker, fetchCompanyWeburlFromFinnhub),
+          DOMAIN_DISCOVERY_TIMEOUT_MS
+        ).catch((err) => {
+          console.warn(`Domain enrichment skipped for ${meta.ticker}:`, err instanceof Error ? err.message : err);
+        });
+      }
+      return null;
+    })
+  );
+  return { status: 'ok', tickerMetas };
+}
+
+
+export type CleanedRow = { raw: any; portfolio_id: string; asset_id: string | null; rowNum: number };
 type AssetsMap = Record<string, { id: string | null; currency: string | null }>;
 
 const STALE_PREVIEW_MESSAGE =
@@ -894,7 +970,7 @@ export function finalTypeOf(raw: { transaction_type: string; quantity?: number |
   return canonical;
 }
 
-function buildAssetsMap(
+export function buildAssetsMap(
   updatedAssets: Array<{ id: string; ticker: string | null; currency: string | null; resolved_ticker?: string | null }>,
   aliases: ImportAssetAlias[]
 ): AssetsMap {
@@ -932,7 +1008,7 @@ function buildAssetsMap(
   return assetsMap;
 }
 
-async function loadFxQuotes(supabase: SupabaseClient, cleaned: CleanedRow[]): Promise<Record<string, Record<string, number>>> {
+export async function loadFxQuotes(supabase: SupabaseClient, cleaned: CleanedRow[]): Promise<Record<string, Record<string, number>>> {
   const distinctDates = Array.from(new Set(cleaned.map((r) => r.raw.date_time).filter(Boolean)));
   const fxQuotesByDate: Record<string, Record<string, number>> = {};
   if (distinctDates.length > 0) {

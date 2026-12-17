@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c next, not started (§16). |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only (§16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -95,6 +95,13 @@ This document records the agreed design. Each implementation step still needs ex
   - T212 windows start 30 days before the last successful complete-through date.
   - A run whose period starts after the day following the last successful complete-through date is held with a gap notice.
 - **Successful import position.** Derived only from successful runs, so a failed run cannot advance it.
+- **Requested, accepted and verified coverage are distinct** (amendment approved 2026-12-17).
+  - The **verified position** counts only runs whose period comes from broker evidence of the reporting period (`broker_request`, `report_metadata`). Gaps are measured from it.
+  - A user-stated period (`user_stated`), or a file name, is **accepted** for its own run but never verified. It never advances the verified position.
+  - A manual report that starts after the verified position, where only earlier stated periods reach its start, is held (`coverage_unverified`). It proceeds only if the user explicitly confirms relying on those stated periods. The confirmation is part of the approved plan and is recorded on the run. Days beyond even the stated coverage are a real gap (`coverage_gap`), which no confirmation bridges.
+  - An automated run without broker evidence of its period is refused (`coverage_not_verified`).
+  - Transaction dates are never evidence of coverage. Each account's first and last activity in a report is shown and recorded for information only. Accounts can be dormant for months or years; the age of the last transaction, or an empty transaction set, never marks a report incomplete.
+  - **Dormant accounts.** An account with no rows in a manual report is either confirmed by the user as having had no activity in the period (recorded as the user's confirmation, with no warning) or refused as missing its data (`account_missing`). The eventual automated retrieval must establish each account's presence and period from broker evidence, so a dormant account produces no warning and does not block an otherwise valid import.
 
 ## 6. Import integrity
 
@@ -204,7 +211,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    6. ACCOUNTING.md amendment: **done** 2026-12-16 (§15).
 
    **The shared foundation is complete (2026-12-16), on DEV only.** Nothing from it is on PROD (§15, production prerequisites).
-2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batches 2c–2e to follow (§16).
+2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batch 2c **accepted** 2026-12-17; batches 2d–2e to follow (§16).
 3. **T212 manual import.**
 4. **IBKR + T212 automation on DEV, supervised.** Includes:
    - new T212 keys
@@ -437,7 +444,7 @@ Decisions made while implementing it, for review:
   - Finished runs return their stored outcome.
   - Committed and transfers-pending runs carry on to transfers.
 - **Duplicate re-check.** For each new row, the confirm passes `ingest_commit` the number of stored rows identical on its 8 comparison columns. Any change between reading the data and the commit is refused under the lock.
-- **Import position.** It is the latest complete-through date of complete or nothing_new runs that include the portfolio and pass the same coverage rule, checked again in TypeScript. Committed and transfers-pending runs do not count until they are complete.
+- **Import position.** It is the latest complete-through date of complete or nothing_new runs that include the portfolio and pass the same coverage rule, checked again in TypeScript. Committed and transfers-pending runs do not count until they are complete. The verified position counts only broker-evidenced runs (§5, amendment 2026-12-17).
 - **Transfer rows deleted before their record is created** (acceptance amendment, 2026-12-16). Such a run is **held for review** (`held`, `transfer_row_deleted`, with a clear message), never completed automatically.
   - Transfer records are still created for its other rows.
   - A held run does not advance the import position.
@@ -574,7 +581,7 @@ Verification on DEV (2026-12-16):
 
 **Still outstanding:**
 - Held-run resolution remains Essential before unattended PROD operation (§13).
-- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batches 2a and 2b accepted and complete; batch 2c is next and needs its own approval (§16).
+- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batches 2a, 2b and 2c accepted and complete; batch 2d is next and needs its own approval (§16).
 
 ## 16. Step 2: native IBKR import
 
@@ -717,4 +724,144 @@ Text.From in split notes is proven only for 0, and for 0.0001 ≤ |n| < 10^15 wi
 
 **Production prerequisite added:** the migration `20261220090000`, fourth in the production prerequisites list, applied after the three earlier ones and verified, needs its own approval like them.
 
-**Next step after acceptance: batch 2c** (server preview and confirm for the native IBKR import). Not started; needs its own approval. Open decisions for it are recorded above: the three pre-C15 transfers, the FX reconciliation control.
+**Next step after acceptance: batch 2c** (server preview and confirm for the native IBKR import). Approved 2026-12-16 and implemented 2026-12-17; see the batch 2c record below. Both open decisions are resolved there: the FX reconciliation control, and the pre-C15 transfers, which were resolved by the correction recorded after it.
+
+**Batch 2c: server preview and confirm (accepted 2026-12-17, subject to and including the report-coverage amendment below; DEV only).**
+
+*What it does.* One original IBKR Flex report containing both linked accounts is previewed, then confirmed, on the server. The steps are the existing ones; no shared rule was changed:
+1. The report is stored in the protected report store.
+2. The accepted adapter reads it.
+3. The report controls run.
+4. The CSV import's own validation, asset resolution and cash-leg rules apply.
+5. The shared planner decides each row.
+6. The shared commit engine writes.
+
+*Code:*
+- `src/lib/ingest/ibkrImport.ts`: preview, confirm, asset creation, acknowledgement, and the read-only dry run.
+- `src/lib/ingest/adapters/ibkrControls.ts`: IBKR-only report controls.
+- `src/lib/ingest/ackBinding.ts` and `src/lib/ingest/acknowledge.ts`: bound acknowledgements.
+- `src/app/api/import-broker/route.ts`: a thin, authenticated route (`?broker=IBKR&stage=preview|create_assets|acknowledge|confirm`). The browser sends only the stored report's SHA-256 and the stated period, never rows.
+- `src/lib/importTransactions.ts`: the CSV route's validation, ticker lookup, asset creation and CSV parsing moved, unchanged, into exported functions that both paths call. Behaviour is unchanged: the 249 CSV import tests and their snapshots are unchanged, and the live CSV database check passes.
+- `src/lib/ingest/commit.ts`: bound acknowledgements and the read-back check.
+- `tools/ibkr-dryrun/run.ts`: the read-only dry-run tool (DEV only).
+- No migration.
+
+*Decisions implemented (approved 2026-12-16):*
+- **Every line accounted for.** Each Trades, Cash Transactions and Transfers line must produce exactly one row of its own section, account and line, or be an excluded GBP.USD line. Each Corporate Action pair must produce one SPL, and no output row may be unexplained. Any other Forex P/L level of detail than TRANSACTION stops the report.
+- **FX control, exact decimal.** Every Forex P/L event belongs to exactly one account and day. Each day's FXM value must equal the workbook's own sum for that day, so imported values are unchanged. Exact decimal totals and event counts must agree. No tolerance is used. A difference caused only by floating-point addition order passes, and any real difference stops the report.
+- **Both accounts required.** A report missing a linked account stops (`account_missing`), unless the user confirms that account had no activity in the period (amendment below). Accounts come only from `portfolios.broker_account_ref`. The matched portfolio must be the account's own.
+- **Strict validation.** Any row the CSV rules would reject or ignore stops the whole report (`rows_not_valid`), as does any row that row-building skips (`rows_not_built`). New tickers stop the plan until the confirmed assets exist (`needs_assets`); only the report's own tickers can be created.
+- **Stated period and completeness kept separate.** The user's stated period is recorded as stated (`coverage_source = 'user_stated'`, `reconciliation.report.statedPeriod`). It is accepted, never verified, as complete through its end date only if all of the following hold (`reconciliation.report.coverage`, amended below):
+  - the end is before the upload day
+  - both accounts are present
+  - every control passes
+  - no row falls outside the period (otherwise the plan is blocked)
+
+  The controls are recorded with the run. See consideration 2 below for what this does not prove.
+- **Bound acknowledgements.** An acknowledgement is stored as `ack1:` followed by the item's key, the reviewed rows and a SHA-256 of their 13 financial fields. It applies only while those values are unchanged. If the stored transaction or the broker's figures change, the item returns to review. Plain stored keys are ignored. A note is required. Recording requires the exact preview fingerprint the user reviewed. Pairing a report row with its existing transaction is allowed only for a near match.
+- **Read-back after commit.** The expected rows are recorded on the run before the commit. After it, each stored row is checked against them: one row per key, its values, and its notes.
+  - A mismatch holds the run (`readback_mismatch`). A held run does not advance the import position, is never committed again, and blocks new confirms for its portfolios.
+  - If the rows cannot be read, the run stays committed and the position is not advanced (`readback_failed`). Retrying the same run id finishes it.
+- **Dry run.** The dry run uses a read-only client: every write and function call throws. It writes nothing to the report store or the database and creates no run. Where a portfolio has no baseline, it uses an in-memory stand-in baseline equal to the stated end, so nothing counts as new. The result has no run id and no fingerprint, and cannot be confirmed: a real confirm recalculates from stored data. The tool's labelled, analysis-only options are `--stand-in-asset` and `--only-report-accounts`.
+
+*DEV configuration (each approved separately):*
+- (a) `broker_account_ref` was set on the two DEV IBKR portfolios from the protected account map (2026-12-17, after a verified backup).
+- (b) The report store is `~/holdingshub-report-store` (owner-only), with `HOLDINGSHUB_REPORT_STORE` in `.env.local` (2026-12-17).
+- (c) Transfer acknowledgements: not needed after the correction below.
+- (d) Baselines: **not assigned** to any real portfolio. No key has been adopted on real data, and the 59 newer 2026 rows have not been imported.
+
+*Verification (2026-12-17):*
+- Standard tests: 1,235 passed, 0 failed. All 1,168 earlier tests are still present with the same result, plus 67 new ones (14 of them from the coverage amendment).
+- 23 safeguards were broken deliberately, one at a time; the tests caught each one.
+- Type check is clean, and the scratch build succeeds (existing Edge Runtime warnings only).
+- Adapter parity is unchanged (2025 and 2026). The rows passed to the CSV validation code are identical to those from Excel's saved CSV: 163/163 and 180/180.
+- Database checks on DEV, all passing:
+  - the new `tests/db/broker-ingestion-ibkr.check.ts` (36 checks after the amendment)
+  - foundation (56), adoption (17), import name (C18) and concurrency
+  - runs (27) and CSV (35, including the live HTTP section)
+- An unauthenticated request to the new route is refused (401).
+- The new database check fails when the read-back is skipped and when the acknowledgement binding is disabled.
+- After all database tests, every public table was byte-identical to before, the accounting snapshot was identical, and no synthetic user, portfolio, asset, run, acknowledgement or stored report remained.
+- Real reports, read-only: the controls pass on every IBKR report for 2021–2026. Dry-run results are in the correction record below.
+
+The new database check covers:
+- preview, confirm, both accounts, the protected store, transfers and the read-back
+- duplicate prevention and overlapping reports
+- adoption of exact historical matches (source key only)
+- the near-match review and the acknowledgement concurrency gap
+- a lost reply after the commit, a commit that never landed, a stale plan, and refused reports (C3, single account, unfinished period)
+- a read-back that cannot be done, and a read-back mismatch: held, no position, no re-commit, `portfolio_held`
+
+*Acceptance considerations:*
+1. **Acknowledgement concurrency gap.** Recording re-checks the preview fingerprint, then writes with a single all-or-nothing insert that ignores duplicates. It is not one database transaction under the owner lock, because that would need a migration. The gap is harmless:
+   - An acknowledgement applies only to the exact values reviewed. A change landing between the re-check and the write leaves the acknowledgement stored but not applied, and the item returns to review. The database check demonstrates this.
+   - Identical concurrent requests store one record, because of the unique index on `(portfolio_id, source_key)`.
+   - A held plan can never be confirmed, so an acknowledgement cannot race a commit of the item it covers.
+   - Acknowledgements are never deleted by the application.
+
+   No amendment is needed. A database function under the owner lock remains possible later (Desirable; it needs a migration).
+2. **User-stated coverage and verified completeness: amended (approved and implemented 2026-12-17, code only, no migration).** For a manual IBKR report, the end date is the user's statement (the plain Flex CSV has no period metadata). The system verifies independently:
+   - the end is before the upload day
+   - every linked account has rows or is confirmed by the user as without activity
+   - every line is accounted for and the FX control passes
+   - no row is outside the stated period
+
+   It cannot verify that the report actually runs to the stated end. Before the amendment, an overstated period (for example states December, but the report was run to June) would have advanced the import position past the missing months. A later report starting after it would then not have shown them as a gap.
+
+   *The amendment* keeps requested coverage, observed activity and verified completeness apart, using existing run metadata (no schema change):
+   - **Requested coverage:** `reconciliation.report.coverage.requested`, with `source: 'user_stated'`.
+   - **Accepted, not verified:** `acceptedThrough` is the run's `complete_through`; `verified: false`.
+   - **Verified position:** counts broker-evidenced runs only (`importPositions(…, { verifiedOnly: true })`), so a stated end never advances it. The planner measures gaps from it. Where only earlier stated periods reach a report's start, the plan is held (`coverage_unverified`) until the user explicitly confirms relying on them (`acceptStatedCoverage`). The confirmation is part of the plan fingerprint and is recorded as `reliesOnStatedCoverage`. Beyond even the stated coverage, the hold is `coverage_gap`, and no confirmation bridges it.
+   - **Observed activity (information only):** `observedActivity` per account, giving row count and first and last activity date, shown in the preview and recorded on the run. Never used as evidence: no warning or hold comes from the age of the last activity or from an empty account.
+   - **Dormant accounts:** an account without rows needs the user's explicit "no activity" confirmation (`noActivity`, recorded as `user_confirmed`); otherwise the report is refused as missing that account's data. A confirmation is refused if it names an account that has rows (`no_activity_contradicted`) or a portfolio not linked to IBKR. It is bound to the approved preview: a confirm without it is refused. The real IBKR reports so far do not show how IBKR writes a combined report with a dormant account (2021–2023 hold one account each; 2024–2025 have activity in both), so the manual rule does not depend on an empty section set.
+   - **Unattended imports:** `confirmIngest` refuses an automated run whose coverage source is not broker evidence (`coverage_not_verified`). The automated IBKR design must take each account's presence and period from the broker (control query, §5), so dormant accounts pass without warnings.
+
+   Consequence for manual use: each manual report that starts after the verified position needs the user's explicit reliance on earlier stated periods, or a report reaching back to the verified position (for now, the baseline). This is intended: manual imports can proceed, but never create a false verified position.
+
+   An overstated FX day treated as final early cannot be counted twice: a later, different total for an imported day goes to review (`fxm_total_changed`).
+
+   *Tests:*
+   - `tests/ingest/ibkr-import.spec.ts`: 12 new tests, covering an overstated period, a gap held and not concealed, the missed rows found by a covering report, explicit reliance, a real gap beyond stated coverage, broker evidence, an automated refusal, and dormant accounts.
+   - `plan.spec.ts`: 1 new test (the gap codes).
+   - `import-broker-route.spec.ts`: 1 new test (confirmations passed through).
+   - DB check `broker-ingestion-ibkr.check.ts` on DEV: 36/36. New are check 3 (held without the confirmation) and check 9 (overstated period with a dormant account on real Postgres).
+   - Disabling the verified-only filter makes 5 tests fail.
+3. **Report completeness risk:** a report cut cleanly inside its last section cannot be detected (recorded below; Essential before unattended ingestion).
+
+*Known limits:*
+- Corporate Action type FS (forward split) is refused, as in the workbook.
+- One account alias appearing in two section sets is refused.
+- Lint: the new files use `any` in the existing style (no new rule categories).
+
+*Before PROD (each needs its own approval):*
+- the migrations already listed
+- the PROD report-store folder and its backup
+- `broker_account_ref` on the PROD IBKR portfolios
+- the same pre-C15 correction on PROD
+- held-run resolution before unattended operation
+
+*Not in 2c:* the import page (2d), baselines, real-data adoption and imports (2e).
+
+**Pre-C15 zero-versus-blank correction (approved 2026-12-17; applied on DEV only).** This resolves batch 2a acceptance item 1 by a specific, approved, one-off data correction. Exact matching was not weakened, and transaction immutability is unchanged apart from this recorded exception (ACCOUNTING.md §15 item 3).
+- **Found by the batch 2c dry runs:** beyond the 3 transfers, IBKR rows stored before C15 also hold `cash_fx_to_portfolio` 0 where the report's FX rate is blank. In total:
+  - 133 FXM and 1 SPL with that field at 0
+  - 8 ISA security TINs with `cash_value` 0: the 3 from 2025 and 5 dated 2024-03-18
+- **Evidence:** all 142 rows were verified against the original IBKR reports for 2021–2026 (archived originals, SHA-256 recorded).
+  - 140 were dry-run near matches whose only differing field is the corrected one.
+  - The 2 FXM rows of 2024-12-31 were compared field by field. The planner defers the final day's FXM of a stated period.
+  - Single-account archive years were analysed with the dry-run tool's analysis-only `--only-report-accounts`. The import's refusal of single-account reports is unchanged.
+- **Applied:** in one transaction with full-row hash checks, after a verified backup. A trial apply, rollback and reapply was run. The app's accounting snapshot was byte-identical throughout, and only `transactions` changed.
+- **Dry runs afterwards:** no near matches remain.
+  - 2021, 2022, 2023 and 2025: every row matches exactly.
+  - 2024: 142 exact, plus the 2 deferred year-end FXM rows, now equal in every field.
+  - 2026 (provisional): 104 exact, plus 59 rows newer than DEV.
+- Consequence: the planned transfer acknowledgements (step (c)) are no longer needed for these rows. PROD needs the same correction, separately approved, before its first native import.
+
+**Report completeness risk (Essential before unattended ingestion).** A Flex CSV has no end marker. A report cut cleanly at a line break inside the last section of the last account is indistinguishable from a complete report. Every other truncation tested is refused:
+- mid-line: `IBKR.TruncatedReport`
+- missing sections: `IBKR.IncompleteSectionSet`
+
+This must be resolved before any unattended (scheduled) ingestion. A manually uploaded report is checked by the user's preview review in the meantime.
+
+**Observation, not investigated (recorded 2026-12-17).** The migrated ISA exports for 2022–2024 cover the ISA account before the March 2024 migration. That history is not in HoldingsHub's `IBKR ISA STK` portfolio, which starts on 2024-03-18. This is recorded only: there is no investigation, import or change. The 2022 export also contains a forward split (Corporate Action type FS), which the adapter does not support. The 2024 export has the old and new accounts under one alias, which the adapter refuses.
+

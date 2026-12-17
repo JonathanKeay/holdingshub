@@ -30,7 +30,7 @@
 //     covered period move the import position (the database also refuses a
 //     successful status without one).
 //
-// Reused unchanged: planIngest, ingest_commit, processImportedTransfers and
+// Reused unchanged: planIngest (through planWithAcknowledgements, batch 2c), ingest_commit, processImportedTransfers and
 // filterAlreadyLinkedTransactionIds. The financial values written are the
 // plan's own; this module adds only created_at (the CSV import's rule: 1 ms
 // apart, in plan order) and the row-level duplicate counts that ingest_commit
@@ -38,13 +38,15 @@
 
 import type { SupabaseClient } from '@supabase/supabase-js';
 import {
-  planIngest, canonicalNumber, isIsoDate, addDays, BROKERS,
+  canonicalNumber, isIsoDate, addDays, BROKERS,
   type Broker, type Coverage, type ExistingTransaction, type IngestPlan, type NewRow,
   type PortfolioContext, type ReportRow,
 } from '@/lib/ingest/plan';
 import {
   processImportedTransfers, filterAlreadyLinkedTransactionIds, type InsertedTxnForTransfer,
 } from '@/lib/transferImportIntegration';
+import { planWithAcknowledgements, financialValues, type StoredAcknowledgement } from '@/lib/ingest/ackBinding';
+import { createHash } from 'node:crypto';
 
 // ---------------------------------------------------------------- types
 
@@ -76,6 +78,8 @@ export type RunRecord = {
   plan_fingerprint: string | null;
   counts: Record<string, unknown>;
   transfer_transaction_ids: string[];
+  /** Report controls, the expected rows (recorded before the commit) and the read-back result (batch 2c). */
+  reconciliation: Record<string, any> | null;
   error_code: string | null;
   error_message: string | null;
   created_at: string;
@@ -99,6 +103,14 @@ export type ConfirmInput = {
   /** The adapter's rows, exactly as at preview. */
   rows: ReportRow[];
   report: { sha256: string; filename?: string | null; path?: string | null };
+  /**
+   * The user has explicitly confirmed relying on earlier USER-STATED (not
+   * verified) coverage for the days between the verified position and this
+   * report's start (§5). Changes the plan (and so its fingerprint).
+   */
+  acceptStatedCoverage?: boolean;
+  /** The report's own control figures (e.g. IBKR line accounting and FX control), recorded on the run. Not part of the binding. */
+  reconciliation?: Record<string, unknown> | null;
   /** Clock, for tests. */
   now?: () => number;
 };
@@ -143,7 +155,7 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const PAGE = 1000;
 const IN_CHUNK = 200;
-const RUN_COLUMNS = 'id, user_id, broker, origin, portfolio_ids, status, report_sha256, coverage_from, coverage_to, complete_through, coverage_source, plan_fingerprint, counts, transfer_transaction_ids, error_code, error_message, created_at, finished_at';
+const RUN_COLUMNS = 'id, user_id, broker, origin, portfolio_ids, status, report_sha256, coverage_from, coverage_to, complete_through, coverage_source, plan_fingerprint, counts, transfer_transaction_ids, reconciliation, error_code, error_message, created_at, finished_at';
 const TX_COLUMNS = 'id, portfolio_id, asset_id, type, date, created_at, quantity, price, fee, cash_value, cash_ccy, settle_value, settle_ccy, cash_fx_to_portfolio, split_factor, notes, source_key';
 
 const sortedUnique = (xs: string[]) => [...new Set(xs)].sort();
@@ -194,8 +206,15 @@ async function readRun(sb: SupabaseClient, runId: string): Promise<RunRecord | n
  * exists and belongs to the user.
  */
 export async function loadPlanContext(
-  sb: SupabaseClient, userId: string, portfolioIds: string[],
-): Promise<{ portfolios: PortfolioContext[]; keysInOtherPortfolios: { portfolio_id: string; source_key: string }[] }> {
+  sb: SupabaseClient, userId: string, portfolioIds: string[], opts: { acceptStatedCoverage?: boolean } = {},
+): Promise<{
+  portfolios: PortfolioContext[];
+  keysInOtherPortfolios: { portfolio_id: string; source_key: string }[];
+  /** Stored acknowledgements of these portfolios. They reach the planner only through planWithAcknowledgements (bound to the reviewed values). */
+  acknowledgements: StoredAcknowledgement[];
+  /** Per portfolio: the verified position (broker-evidenced runs only) and the accepted position (any source, incl. user-stated). */
+  positions: { verified: Record<string, string | null>; accepted: Record<string, string | null> };
+}> {
   const pids = sortedUnique(portfolioIds);
   const { data: owned, error } = await sb.from('portfolios').select('id, user_id, ingest_baseline').eq('user_id', userId);
   if (error) throw new IngestError('read_failed', error.message);
@@ -213,7 +232,8 @@ export async function loadPlanContext(
     for (const r of data ?? []) totWithTransfer.add((r as any).out_transaction_id);
   }
   const acks = await selectAll<any>(() => sb.from('import_acknowledgements').select('id, portfolio_id, source_key').in('portfolio_id', pids));
-  const positions = await importPositions(sb, userId, pids);
+  const accepted = await importPositions(sb, userId, pids);
+  const verified = await importPositions(sb, userId, pids, { verifiedOnly: true });
 
   const others = [...ownedById.keys()].filter((id) => !pids.includes(id));
   const keysInOtherPortfolios = others.length === 0 ? [] : (await selectAll<any>(() =>
@@ -223,8 +243,14 @@ export async function loadPlanContext(
   const portfolios: PortfolioContext[] = pids.map((pid) => ({
     portfolioId: pid,
     baseline: (ownedById.get(pid) as any).ingest_baseline ?? null,
-    lastCompleteThrough: positions[pid] ?? null,
-    acknowledgedKeys: acks.filter((a) => a.portfolio_id === pid).map((a) => a.source_key as string),
+    // §5: gaps are measured from VERIFIED coverage only. A user-stated end
+    // never advances it; relying on it needs the user's explicit confirmation.
+    lastCompleteThrough: verified[pid] ?? null,
+    statedCompleteThrough: accepted[pid] ?? null,
+    acceptStatedCoverage: opts.acceptStatedCoverage === true,
+    // Batch 2c: never the stored keys directly. planWithAcknowledgements gives
+    // the planner only acknowledgements whose bound values still hold.
+    acknowledgedKeys: [],
     existing: existing.filter((t) => t.portfolio_id === pid).map((t): ExistingTransaction => ({
       id: t.id, portfolio_id: t.portfolio_id, asset_id: t.asset_id, type: t.type, date: toPlainDate(t.date),
       quantity: t.quantity, price: t.price, fee: t.fee, cash_value: t.cash_value, cash_ccy: t.cash_ccy,
@@ -233,7 +259,9 @@ export async function loadPlanContext(
       hasTransferRecord: totWithTransfer.has(t.id),
     })),
   }));
-  return { portfolios, keysInOtherPortfolios };
+  const acknowledgements: StoredAcknowledgement[] = acks
+    .map((a) => ({ portfolio_id: a.portfolio_id as string, source_key: a.source_key as string }));
+  return { portfolios, keysInOtherPortfolios, acknowledgements, positions: { verified, accepted } };
 }
 
 // ---------------------------------------------------------------- import position
@@ -246,13 +274,21 @@ export function hasValidCoverage(r: Pick<RunRecord, 'coverage_from' | 'coverage_
     r.complete_through! >= addDays(r.coverage_from!, -1);
 }
 
+/** Coverage sources that are broker evidence of the reporting period (§5). A user-stated period, or a file name, is not. */
+export const VERIFIED_COVERAGE_SOURCES: readonly string[] = ['broker_request', 'report_metadata'];
+
 /**
  * The successful import position of each portfolio: the latest complete-through
  * date of this user's 'complete' or 'nothing_new' runs that include it and have
  * a valid covered period. Failed, started, held, committed and
  * transfers-pending runs never count. null when there is none.
+ *
+ * By default this is the ACCEPTED position, including user-stated periods.
+ * With verifiedOnly, only runs whose coverage came from broker evidence count:
+ * the VERIFIED position, from which coverage gaps are measured.
  */
-export async function importPositions(sb: SupabaseClient, userId: string, portfolioIds: string[]): Promise<Record<string, string | null>> {
+export async function importPositions(sb: SupabaseClient, userId: string, portfolioIds: string[],
+  opts: { verifiedOnly?: boolean } = {}): Promise<Record<string, string | null>> {
   const pids = sortedUnique(portfolioIds);
   const out: Record<string, string | null> = Object.fromEntries(pids.map((p) => [p, null]));
   if (pids.length === 0) return out;
@@ -260,6 +296,7 @@ export async function importPositions(sb: SupabaseClient, userId: string, portfo
     .eq('user_id', userId).in('status', POSITION_STATUSES).overlaps('portfolio_ids', pids));
   for (const r of runs) {
     if (r.user_id !== userId || !POSITION_STATUSES.includes(r.status) || !hasValidCoverage(r)) continue;
+    if (opts.verifiedOnly && !VERIFIED_COVERAGE_SOURCES.includes(r.coverage_source ?? '')) continue;
     for (const pid of r.portfolio_ids ?? []) {
       if (pid in out && (out[pid] === null || r.complete_through! > out[pid]!)) out[pid] = r.complete_through;
     }
@@ -376,6 +413,11 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
   const sb = input.supabase;
   const bad = invalidConfirm(input);
   if (bad) return outcome(input.runId, 'refused', 'invalid_request', `Invalid ${bad}. Nothing was done.`);
+  // §5: an unattended run must have broker evidence of the period it covers.
+  if (input.origin === 'automated' && !VERIFIED_COVERAGE_SOURCES.includes(input.coverageSource)) {
+    return outcome(input.runId, 'refused', 'coverage_not_verified',
+      'An automated import needs broker evidence of the reporting period; a stated period or file name is not enough. Nothing was done.');
+  }
   const nowMs = (input.now ?? Date.now)();
   const binding: Binding = {
     userId: input.userId, broker: input.broker, origin: input.origin, portfolioIds: input.portfolioIds,
@@ -396,6 +438,7 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
     report_sha256: input.report.sha256, report_filename: input.report.filename ?? null, report_path: input.report.path ?? null,
     coverage_from: input.coverage.from, coverage_to: input.coverage.to, complete_through: input.coverage.completeThrough,
     coverage_source: input.coverageSource, plan_fingerprint: input.approvedFingerprint,
+    reconciliation: { report: input.reconciliation ?? null },
   });
   if (insertError) {
     // Already recorded (a repeat), or the reply was lost: act on what is stored.
@@ -432,9 +475,9 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
   let ctx: Awaited<ReturnType<typeof loadPlanContext>>;
   let plan: IngestPlan;
   try {
-    ctx = await loadPlanContext(sb, input.userId, input.portfolioIds);
-    plan = planIngest({ broker: input.broker, coverage: input.coverage, rows: input.rows,
-      portfolios: ctx.portfolios, keysInOtherPortfolios: ctx.keysInOtherPortfolios });
+    ctx = await loadPlanContext(sb, input.userId, input.portfolioIds, { acceptStatedCoverage: input.acceptStatedCoverage });
+    plan = planWithAcknowledgements({ broker: input.broker, coverage: input.coverage, rows: input.rows,
+      portfolios: ctx.portfolios, keysInOtherPortfolios: ctx.keysInOtherPortfolios }, ctx.acknowledgements).plan;
   } catch (e) {
     const code = e instanceof IngestError ? e.code : 'context_failed';
     return failRun(sb, input.userId, input.runId, code, String((e as Error).message ?? e));
@@ -446,6 +489,19 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
   if (plan.status !== 'ready') {
     return failRun(sb, input.userId, input.runId, 'plan_not_ready',
       `The plan is ${plan.status}, not ready. Nothing was written.`);
+  }
+
+  // 3b. Record what the commit must write, for the read-back after it (batch
+  //     2c). Only while the run is still started; otherwise nothing is written.
+  try {
+    const expected = expectedReadBack(plan, ctx.portfolios);
+    const { data, error } = await sb.from('import_runs')
+      .update({ reconciliation: { report: input.reconciliation ?? null, expected } })
+      .eq('id', input.runId).eq('user_id', input.userId).eq('status', 'started').select('id');
+    if (error) throw new IngestError('write_failed', error.message);
+    if ((data ?? []).length !== 1) throw new IngestError('run_not_started', 'The run is no longer open.');
+  } catch (e) {
+    return failRun(sb, input.userId, input.runId, e instanceof IngestError ? e.code : 'write_failed', String((e as Error).message ?? e));
   }
 
   // 4. Commit: one database transaction, all or nothing.
@@ -517,6 +573,95 @@ async function continueExisting(sb: SupabaseClient, userId: string, run: RunReco
   }
 }
 
+// ---------------------------------------------------------------- read-back (batch 2c)
+
+type ExpectedRow = { portfolio_id: string; source_key: string; transaction_id: string | null; digest: string };
+
+/** A stored row's identity and values: key, portfolio, every financial field and the notes. */
+function rowDigest(sourceKey: string, row: { portfolio_id: string; notes?: string | null } & Parameters<typeof financialValues>[0]): string {
+  return createHash('sha256')
+    .update(JSON.stringify([sourceKey, row.portfolio_id, financialValues(row), row.notes ?? null]))
+    .digest('hex');
+}
+
+/** What the commit must leave behind: each new row under its key, and each adopted row with its key and unchanged values. */
+export function expectedReadBack(plan: IngestPlan, portfolios: PortfolioContext[]): { rows: ExpectedRow[] } {
+  const existing = new Map<string, ExistingTransaction>();
+  for (const p of portfolios) for (const t of p.existing) existing.set(t.id, t);
+  const rows: ExpectedRow[] = plan.newRows.map((r) => ({
+    portfolio_id: r.portfolio_id, source_key: r.source_key, transaction_id: null, digest: rowDigest(r.source_key, r),
+  }));
+  for (const a of plan.adoptions) {
+    const t = existing.get(a.transaction_id);
+    if (!t) throw new IngestError('context_failed', 'An adoption target is not in the planning context.');
+    rows.push({ portfolio_id: t.portfolio_id, source_key: a.source_key, transaction_id: t.id, digest: rowDigest(a.source_key, t) });
+  }
+  return { rows };
+}
+
+/**
+ * Verifies a committed run's rows against the expectation recorded before its
+ * commit: every expected key present exactly once in its portfolio, with
+ * exactly the planned values (adopted rows: the same transaction, unchanged).
+ * Returns null when the read-back has passed (now or before). Otherwise the
+ * outcome to return: the run is HELD on a mismatch or a missing expectation
+ * (no import position, no repeat commit, further confirms for its portfolios
+ * refused); left unchanged (committed or transfers pending, resumable, no
+ * position) when the rows could not be read.
+ */
+async function ensureReadBack(sb: SupabaseClient, userId: string, run: RunRecord): Promise<RunOutcome | null> {
+  const rec = (run.reconciliation ?? {}) as Record<string, any>;
+  if (rec.readback?.ok === true) return null;
+  const expected: ExpectedRow[] | undefined = rec.expected?.rows;
+  let problems: string[];
+  if (!Array.isArray(expected)) {
+    problems = ['No expected rows were recorded before the commit, so the commit cannot be verified.'];
+  } else {
+    try {
+      problems = await readBackProblems(sb, run, expected);
+    } catch (e) {
+      return fromRun(run, { code: 'readback_failed',
+        message: `The imported rows could not be read back for verification (${String((e as Error).message ?? e)}). The run is unchanged; retry with the same run id.` });
+    }
+  }
+  if (problems.length === 0) {
+    await sb.from('import_runs').update({ reconciliation: { ...rec, readback: { ok: true, rows: expected!.length } } })
+      .eq('id', run.id).eq('user_id', userId).in('status', ['committed', 'transfers_pending']);
+    return null;
+  }
+  await sb.from('import_runs').update({
+    status: 'held', error_code: 'readback_mismatch',
+    error_message: `The imported rows do not read back exactly as planned (${problems.length} problem(s)). ` +
+      'The run is held for review: it does not advance the import position, it will not be committed again, ' +
+      'and further imports into its portfolios are refused until it is resolved.',
+    reconciliation: { ...rec, readback: { ok: false, problems: problems.slice(0, 50) } },
+  }).eq('id', run.id).eq('user_id', userId).in('status', ['committed', 'transfers_pending']);
+  let after: RunRecord | null = null;
+  try { after = await readRun(sb, run.id); } catch { /* reported below */ }
+  if (!after) return outcome(run.id, 'unknown', 'status_unverified', 'The run could not be read back.');
+  return fromRun(after);
+}
+
+async function readBackProblems(sb: SupabaseClient, run: RunRecord, expected: ExpectedRow[]): Promise<string[]> {
+  const pids = run.portfolio_ids ?? [];
+  const keys = sortedUnique(expected.map((e) => e.source_key));
+  const stored: any[] = [];
+  for (const part of chunks(keys)) {
+    stored.push(...await selectAll<any>(() => sb.from('transactions').select(TX_COLUMNS)
+      .in('portfolio_id', pids).in('source_key', part)));
+  }
+  const problems: string[] = [];
+  for (const e of expected) {
+    const hits = stored.filter((t) => t.portfolio_id === e.portfolio_id && t.source_key === e.source_key);
+    if (hits.length !== 1) { problems.push(`${e.source_key}: found ${hits.length} stored row(s), expected 1.`); continue; }
+    const t = hits[0];
+    if (e.transaction_id !== null && t.id !== e.transaction_id) { problems.push(`${e.source_key}: stored on a different transaction than the one adopted.`); continue; }
+    const digest = rowDigest(e.source_key, { ...t, date: toPlainDate(t.date) });
+    if (digest !== e.digest) problems.push(`${e.source_key}: stored values differ from the plan.`);
+  }
+  return problems;
+}
+
 // ---------------------------------------------------------------- transfers
 
 /**
@@ -530,6 +675,10 @@ async function continueExisting(sb: SupabaseClient, userId: string, run: RunReco
  * cannot silently re-create the deleted transaction. Never touches transactions.
  */
 async function finishTransfers(sb: SupabaseClient, userId: string, run: RunRecord): Promise<RunOutcome> {
+  // Batch 2c: the committed rows must read back exactly as planned before
+  // anything else happens; otherwise the run is held.
+  const stop = await ensureReadBack(sb, userId, run);
+  if (stop) return stop;
   const ids = sortedUnique(run.transfer_transaction_ids ?? []);
   let transferErrors: { transactionId: string; error: string }[] = [];
   try {
