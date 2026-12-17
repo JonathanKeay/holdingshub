@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only (§16). |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only (§16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -211,7 +211,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    6. ACCOUNTING.md amendment: **done** 2026-12-16 (§15).
 
    **The shared foundation is complete (2026-12-16), on DEV only.** Nothing from it is on PROD (§15, production prerequisites).
-2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batch 2c **accepted** 2026-12-17; batches 2d–2e to follow (§16).
+2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batch 2c **accepted** 2026-12-17; batch 2d (import page) **accepted** 2026-12-17; batch 2e to follow (§16).
 3. **T212 manual import.**
 4. **IBKR + T212 automation on DEV, supervised.** Includes:
    - new T212 keys
@@ -581,7 +581,7 @@ Verification on DEV (2026-12-16):
 
 **Still outstanding:**
 - Held-run resolution remains Essential before unattended PROD operation (§13).
-- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batches 2a, 2b and 2c accepted and complete; batch 2d is next and needs its own approval (§16).
+- Step 2 (IBKR manual import): plan accepted 2026-12-16, each batch separately approved. Batches 2a, 2b, 2c and 2d accepted and complete; batch 2e is next and needs its own approval (§16).
 
 ## 16. Step 2: native IBKR import
 
@@ -841,6 +841,52 @@ The new database check covers:
 - held-run resolution before unattended operation
 
 *Not in 2c:* the import page (2d), baselines, real-data adoption and imports (2e).
+
+**Batch 2d: the import page (approved 2026-12-17; ACCEPTED AND COMPLETE 2026-12-17, including both amendments; DEV only).**
+
+*What it does.* The existing import page offers a **Report type**: "HoldingsHub CSV" (the default, which includes the Excel workbooks' output and works exactly as before) or "IBKR Flex report (original)". The IBKR type shows a small panel on the same page, in the same style. It calls the batch 2c route; every check stays on the server, and the page only presents the answer. No migration, no new dependency, no change to accounting, planning or commit rules.
+
+*Code:*
+- `src/app/import/page.tsx`: the report type choice, a first-line check of the chosen file, and the broker panel. The CSV flow's own code is unchanged.
+- `src/app/import/NewTickersPanel.tsx`: the existing New Tickers block, moved unchanged (verified text-identical) and used by both flows.
+- `src/app/import/BrokerReportImport.tsx`: the IBKR panel.
+- `src/lib/ingest/brokerImportView.ts`: plain helpers (report types, recognition, Confirm rule, plan presentation, outcome wording, the unresolved-confirm record).
+- `src/lib/ingest/adapters/ibkr.ts`: one added read-only export, `isIbkrSectionHeaderLine`, reusing the adapter's own section signatures. The adapter's behaviour is unchanged.
+- `src/lib/ingest/ibkrImport.ts`: an `account_missing` refusal now also lists the accounts without rows (portfolio id and import name), so the page can offer the "no activity" confirmation. Additive only.
+
+*Behaviour:*
+- **Report types** are one list. Trading 212 is added later as one more entry with its broker code; the route already takes `?broker=`. Not implemented.
+- **File recognition.** For the IBKR type, a file whose first line is not an IBKR section header cannot be previewed (the adapter would refuse it anyway). For the HoldingsHub CSV type nothing is restricted: a positively recognised IBKR report only gets an advisory note, and Preview stays available.
+- **Coverage** is shown as three separate things: the requested period, labelled "stated by you, unverified"; "Verification: not verified", stating that an import records the period as stated and does not establish verified coverage; and the observed activity per account, labelled information only.
+- **Dormant accounts.** After an `account_missing` refusal, a tick box per missing account records the user's "no activity" confirmation and previews again. **Stated coverage:** a tick box appears only for a `coverage_unverified` hold, never for `coverage_gap`.
+- **Shown:** report checks, counts by outcome, rows grouped by outcome (review and rejected open), near-match differing fields, holds and hard stops, and existing-side review items. Portfolio import names are shown, never full account numbers; anything that looks like one in a server message is shortened (`U…123`).
+- **New assets** use the existing New Tickers block and the 2c `create_assets` step, then preview again.
+- **Confirm** is enabled only for a plan the server marked ready, with its run id and fingerprint, while nothing is in flight and no earlier confirm is unresolved. Any change of file, period or confirmation discards the preview.
+- **Outcomes and safe retry.** Before a confirm is sent, its run id, report, period, fingerprint and confirmations are stored in the browser (`localStorage`). Complete, nothing new, held, failed, and a refusal on the first attempt are final. Committed, transfers pending, in progress, unknown, a lost reply, a reply without a result, and a refusal after an earlier attempt are not final. Until the outcome is final, the page shows the unresolved import (also after a reload), allows only "Check result" or "Finish import", which repeat the same confirm with the same run id, and keeps every new confirm disabled. A deliberate "Stop tracking" (with a warning) is the only other way out. Held runs are not resolved here (held-run resolution remains separate).
+
+*Amendments after the DEV browser check (requested 2026-12-17):*
+1. **No baseline = not assessed.** Without a baseline the planner rejects each row before matching, so the preview showed 180 rejected rows and 180 existing transactions "missing from the report", although the dry runs show all 180 match. The page now shows those rows as "Not assessed (no baseline)" and those transactions as "not compared", with a note that matching has not been assessed. Neither appears as a rejection or a discrepancy. Only portfolios with a `missing_baseline` hard stop are affected; genuine findings elsewhere are shown as before. The plan, its fingerprint and its blocked status are unchanged (presentation only, `planView`).
+2. **Stale status messages.** Choosing another file or changing the period now clears the preview and its status message through one helper (`invalidatePreview`). A completed import's result stays shown when the page clears the file afterwards. The unresolved-confirm record is never touched by this.
+
+*Verification (2026-12-17):*
+- Standard tests: 1,278 passed, 0 failed (5 skipped or todo, as before). All 1,235 earlier passing tests are present by name with the same result, plus 43 new ones: `tests/ingest/broker-import-view.spec.ts` (30), `tests/components/brokerImportPage.spec.ts` (12), `tests/ingest/ibkr-import.spec.ts` (1).
+- 18 safeguards were broken deliberately, one at a time; the tests caught each one (12 for the batch, 6 for the amendments).
+- Type check clean. Lint counts in changed existing files equal HEAD; new files clean. The scratch build succeeds (existing Edge Runtime warnings only).
+- DEV browser check by the user (preview only; nothing confirmed or created):
+  - CSV: an Excel-generated HoldingsHub CSV previewed as before (163 valid, 0 invalid, 2 new tickers, 124 duplicate warnings).
+  - IBKR 2026 report: 130 ISA and 33 TRD rows, all 596 data lines accounted for, FX control passed, EL and SNDK identified as new tickers.
+  - IBKR 2025 report: 180 rows, every check passed, confirmation blocked because both baselines are missing.
+  - Wrong-type recognition worked in both directions. Layout and styling accepted.
+  - Final re-check after the amendments: both confirmed working; the revised 2025 preview accepted.
+- DEV database: every public table byte-identical before and after, apart from one `fx_rates` row for 2026-12-17 written by the dashboard's existing daily FX cache (`src/lib/fx.ts`) when the home page loaded at sign-in. Not from the import page. The protected report store holds the two previewed reports (`3fbff4c1ae8f`, `b263e0aaa311`), as approved.
+
+*Recorded for later (not in 2d):*
+- **Acknowledgement recording on the page** (Desirable; deferred by decision 2026-12-17). The server step (`stage=acknowledge`) is retained unchanged. Required UI: select open review items (with "also record the existing transaction" for a near match), enter the required note, record against the reviewed fingerprint, then preview again.
+- **CSV duplicate-warning list** (Desirable, future UI improvement only). A long list (124 rows in the check above) is hard to review. Not changed in this batch.
+- The unresolved-confirm record is kept per browser. Another browser does not see it; the server-side run record is unaffected.
+- Previewing the 2026 report beyond the new-asset step needs EL and SNDK as assets (a DEV write), left to 2e.
+
+*Not in 2d:* real imports, asset creation, baselines, adoption, Trading 212, automation, PROD (all 2e or later, each needing approval).
 
 **Pre-C15 zero-versus-blank correction (approved 2026-12-17; applied on DEV only).** This resolves batch 2a acceptance item 1 by a specific, approved, one-off data correction. Exact matching was not weakened, and transaction immutability is unchanged apart from this recorded exception (ACCOUNTING.md §15 item 3).
 - **Found by the batch 2c dry runs:** beyond the 3 transfers, IBKR rows stored before C15 also hold `cash_fx_to_portfolio` 0 where the report's FX rate is blank. In total:

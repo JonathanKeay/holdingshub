@@ -1,19 +1,35 @@
 'use client';
 
-import { useState, useRef } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import {
   THEME_BLUE_TEXT,
   THEME_BLUE_DISABLED,
   THEME_BLUE_ACTIVE,
   THEME_BLUE_CHECKED,
 } from '../../lib/uiColors';
-import { ISO_CURRENCY_CODES } from '../../lib/manualAssetMetadata';
-import { withCurrencySelected } from '../../lib/importConfirmSelection';
+import NewTickersPanel from './NewTickersPanel';
+import BrokerReportImport, { loadPendingRun } from './BrokerReportImport';
+import {
+  REPORT_FORMATS,
+  DEFAULT_FORMAT_ID,
+  formatById,
+  firstLineOf,
+  csvAdvisory,
+} from '../../lib/ingest/brokerImportView';
 
-const CURRENCY_OPTIONS = Array.from(ISO_CURRENCY_CODES).sort();
+/** Enough of a file to read its first line (for recognising original broker reports). */
+const FIRST_LINE_BYTES = 64 * 1024;
 
 export default function ImportPage() {
   const [file, setFile] = useState<File | null>(null);
+  // Batch 2d: the report type. The HoldingsHub CSV is the default and is
+  // handled exactly as before; an original broker report goes to the broker panel.
+  const [formatId, setFormatId] = useState<string>(DEFAULT_FORMAT_ID);
+  const format = formatById(formatId);
+  // The chosen file's first line (null while reading or with no file).
+  const [firstLine, setFirstLine] = useState<string | null>(null);
+  // An unresolved broker import, mentioned while the CSV type is shown.
+  const [brokerPending, setBrokerPending] = useState(false);
   const [preview, setPreview] = useState<PreviewResponse | null>(null);
   const [status, setStatus] = useState<string | null>(null);
   // Which async action (if any) is currently in flight. A single piece of
@@ -30,6 +46,25 @@ export default function ImportPage() {
   // Batch 5: the user's "I have reviewed N warnings" tick for this preview.
   const [warningsAcknowledged, setWarningsAcknowledged] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    setFirstLine(null);
+    if (!file) return;
+    file.slice(0, FIRST_LINE_BYTES).text()
+      .then((t) => { if (!cancelled) setFirstLine(firstLineOf(t)); })
+      .catch(() => { if (!cancelled) setFirstLine(''); });
+    return () => { cancelled = true; };
+  }, [file]);
+
+  useEffect(() => { setBrokerPending(loadPendingRun() !== null); }, [formatId]);
+
+  const clearFile = () => {
+    setFile(null);
+    setPreview(null);
+    setWarningsAcknowledged(false);
+    if (inputRef?.current) inputRef.current.value = '';
+  };
 
   type PreviewResponse = {
     message: string;
@@ -211,6 +246,27 @@ export default function ImportPage() {
     <main className="max-w-xl mx-auto p-6">
       <h1 className={`text-2xl font-bold mb-4 ${THEME_BLUE_TEXT}`}>Import Transactions</h1>
 
+      <div className="mb-4">
+        <label className="text-sm text-foreground/60">
+          <span className="block mb-1">Report type</span>
+          <select
+            className="border p-2 rounded bg-background text-foreground"
+            value={formatId}
+            disabled={isSubmitting}
+            onChange={(e) => {
+              setFormatId(e.target.value);
+              clearFile();
+              setStatus(null);
+              setUnresolvedTickerRows(null);
+            }}
+          >
+            {REPORT_FORMATS.map((f) => (
+              <option key={f.id} value={f.id}>{f.label}</option>
+            ))}
+          </select>
+        </label>
+      </div>
+
       {/* nicer file chooser: hidden input + visible button + full filename display (tooltip) */}
       <div className="mb-4">
         <input
@@ -264,7 +320,22 @@ export default function ImportPage() {
             <div className="text-sm text-foreground/60">No file selected</div>
           )}
         </div>
+        {format.flow === 'csv' && csvAdvisory(firstLine) && (
+          <div className="mt-2 text-sm text-foreground/70">{csvAdvisory(firstLine)}</div>
+        )}
       </div>
+
+      {format.flow === 'broker' && (
+        <BrokerReportImport format={format} file={file} firstLine={firstLine} onImported={clearFile} />
+      )}
+
+      {format.flow === 'csv' && brokerPending && (
+        <div className="mb-4 text-sm text-foreground/70">
+          An earlier broker report import has not finished. Choose its report type to check its result.
+        </div>
+      )}
+
+      {format.flow === 'csv' && (<>
 
       <div className="space-x-2">
         <button
@@ -346,77 +417,13 @@ export default function ImportPage() {
           )}
 
           {preview.newTickers.length > 0 && (
-            <div className="mt-4">
-              <h3 className="font-semibold mb-1">New Tickers: (please tick to confirm addition)</h3>
-              <ul className="list-none pl-2 space-y-2">
-                {preview.newTickers.map(({ ticker, name, needsManualCurrency }) => (
-                  <li key={ticker}>
-                    <div className="flex items-center space-x-2">
-                      <input
-                        type="checkbox"
-                        checked={confirmedTickers[ticker] || false}
-                        onChange={(e) =>
-                          setConfirmedTickers((prev) => ({
-                            ...prev,
-                            [ticker]: e.target.checked,
-                          }))
-                        }
-                      />
-                      <label>{ticker} {name && <span className="text-sm text-foreground/60">({name})</span>}</label>
-                    </div>
-
-                    {needsManualCurrency && (
-                      <div className="mt-1 ml-6 p-3 bg-yellow-50 border border-yellow-200 rounded text-sm">
-                        <div className="mb-2 text-foreground/80">
-                          {ticker} is genuinely new, but automatic lookup couldn&apos;t determine its currency.
-                          Select its currency below to confirm {ticker} for import.
-                        </div>
-                        <div className="flex items-end gap-3 flex-wrap">
-                          <label className="text-sm text-foreground/60">
-                            <span className="block mb-1">Currency</span>
-                            <select
-                              className="border p-2 rounded bg-background text-foreground"
-                              value={manualMeta[ticker]?.currency || ''}
-                              onChange={(e) => {
-                                const currency = e.target.value;
-                                setManualMeta((prev) => ({
-                                  ...prev,
-                                  [ticker]: { ...prev[ticker], currency, name: prev[ticker]?.name || '' },
-                                }));
-                                // Selecting a currency confirms the ticker too — see
-                                // src/lib/importConfirmSelection.ts for why (this is
-                                // the fix for the 2026-09-14 SHOP DEV acceptance-test
-                                // failure).
-                                setConfirmedTickers((prev) => withCurrencySelected(prev, ticker, currency));
-                              }}
-                            >
-                              <option value="">-- select --</option>
-                              {CURRENCY_OPTIONS.map((code) => (
-                                <option key={code} value={code}>{code}</option>
-                              ))}
-                            </select>
-                          </label>
-                          <label className="text-sm text-foreground/60">
-                            <span className="block mb-1">Name (optional)</span>
-                            <input
-                              type="text"
-                              className="border p-2 rounded bg-background text-foreground"
-                              value={manualMeta[ticker]?.name || ''}
-                              onChange={(e) =>
-                                setManualMeta((prev) => ({
-                                  ...prev,
-                                  [ticker]: { currency: prev[ticker]?.currency || '', name: e.target.value },
-                                }))
-                              }
-                            />
-                          </label>
-                        </div>
-                      </div>
-                    )}
-                  </li>
-                ))}
-              </ul>
-            </div>
+            <NewTickersPanel
+              newTickers={preview.newTickers}
+              confirmedTickers={confirmedTickers}
+              setConfirmedTickers={setConfirmedTickers}
+              manualMeta={manualMeta}
+              setManualMeta={setManualMeta}
+            />
           )}
 
           {preview.omittedNewTickers && preview.omittedNewTickers.length > 0 && (
@@ -453,6 +460,7 @@ export default function ImportPage() {
           )}
         </div>
       )}
+      </>)}
     </main>
   );
 }

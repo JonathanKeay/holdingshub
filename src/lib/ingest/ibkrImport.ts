@@ -106,7 +106,11 @@ export type CoverageConfirmations = {
 };
 
 /** Why a report was refused. Nothing from it can be imported. */
-export type Stop = { code: string; message: string; rows?: { row: string; reason: string }[] };
+export type Stop = {
+  code: string; message: string; rows?: { row: string; reason: string }[];
+  /** account_missing only: the linked accounts without rows, so the page can offer the "no activity" confirmation (friendly names, no account numbers). */
+  accounts?: { portfolioId: string; portfolio: string }[];
+};
 
 type IbkrPortfolio = { id: string; name: string; importName: string; alias: string };
 
@@ -241,10 +245,12 @@ async function prepare(sb: SupabaseClient, userId: string, bytes: Uint8Array, st
     }
     const unconfirmed = withoutRows.filter((p) => !noActivity.has(p.id));
     if (unconfirmed.length > 0) {
-      return stopped('account_missing',
+      const missing = stopped('account_missing',
         `The report has no rows for ${unconfirmed.map((p) => p.importName).join(', ')}. A report must contain every linked IBKR account. ` +
         'If the account had no activity in the stated period, confirm that explicitly (it is recorded as your confirmation, not as verified). ' +
         'Otherwise its data is missing: request the combined report for all linked accounts.');
+      if (missing.status === 'stopped') missing.stop.accounts = unconfirmed.map((p) => ({ portfolioId: p.id, portfolio: p.importName }));
+      return missing;
     }
     controls = checkIbkrControls(bytes, accounts, rows);
   } catch (e) {

@@ -215,6 +215,15 @@ function matchSectionType(fields: string[]): SectionType | null {
   return m.length === 1 ? m[0] : null;
 }
 
+/**
+ * True when one line is a recognised IBKR Flex section header (the adapter's
+ * own signatures). Used by the import page to recognise an original report
+ * from its first line; the adapter itself still decides on the whole file.
+ */
+export function isIbkrSectionHeaderLine(line: string): boolean {
+  return matchSectionType(parseLine(line.replace(/^\uFEFF/, ''), 1)) !== null;
+}
+
 type Block = { type: SectionType; headerLine: number; rows: { line: number; fields: string[] }[] };
 
 /** DetectBlocks, as in the workbook. */

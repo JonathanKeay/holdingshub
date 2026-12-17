@@ -520,6 +520,15 @@ describe('dormant accounts', () => {
     expect(p.stop!.message).toContain('confirm that explicitly');
   });
 
+  it('the refusal names the accounts without rows by id and friendly name, so the page can offer the confirmation (batch 2d)', async () => {
+    const p = await preview(twoAccounts(ISA_ROWS, {}));
+    expect(p.stop!.code).toBe('account_missing');
+    expect(p.stop!.accounts).toEqual([{ portfolioId: PTRD, portfolio: 'IBKR TRD STK' }]);
+    // Other refusals carry no account list.
+    const q = await preview(twoAccounts(ISA_ROWS, { CashTxn: [cash({ AccountAlias: 'STRANGER' })] }));
+    expect(q.stop!.accounts).toBeUndefined();
+  });
+
   it('a confirmed dormant account imports normally: no warning, recorded as the user\'s confirmation', async () => {
     const b = twoAccounts(ISA_ROWS, {});
     const c = { confirmations: { noActivity: [PTRD] } };
