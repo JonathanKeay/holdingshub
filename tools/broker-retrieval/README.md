@@ -2,8 +2,10 @@
 
 Scripts proven in the broker API feasibility phase (14–16 Dec 2026). They download the **same reports
 you would download by hand** from IBKR and Trading 212, and check them against the recovered Power
-Query definitions in `importers/powerquery/`. They are DEV-only manual tools: nothing here imports
-data, changes HoldingsHub, or runs on a schedule.
+Query definitions in `importers/powerquery/`. Nothing here imports data or changes HoldingsHub.
+
+Since ingestion step 4 (automation, Step 1, 2026-12-18) `ibkr_flex_fetch.py` also has an **automation
+mode** (`--role v2|control`), to be called by the future scheduled job. Nothing runs on a schedule yet.
 
 Python 3 standard library and bash only. Run Python with `-I`.
 
@@ -30,8 +32,19 @@ anyone else can read, never print or log credentials, and send them only over HT
 - Trading 212: **History permissions only** (orders, dividends, transactions). Nothing else is needed.
   Download links are pre-signed file URLs; credentials are never sent to them.
 
+**IBKR automation query ids** (not secret, but kept out of conversations and Git) live in a separate
+owner-only file, `~/.config/holdingshub-dev/ibkr-flex-queries.env`:
+
+    IBKR_FLEX_QUERY_V2=<id of "HoldingsHub Export v2">
+    IBKR_FLEX_QUERY_CONTROL=<id of "HoldingsHub Control">
+    IBKR_FLEX_TOKEN_EXPIRES=<YYYY-MM-DD, for the expiry warning>
+
+The automation mode takes only the token from `ibkr-flex.env`; that file's query id (the original
+combined query) is used only by the feasibility mode.
+
 ## Use
-    python3 -I tools/broker-retrieval/ibkr_flex_fetch.py
+    python3 -I tools/broker-retrieval/ibkr_flex_fetch.py                     # original query (feasibility)
+    python3 -I tools/broker-retrieval/ibkr_flex_fetch.py --role v2|control [--out-dir DIR] [--json]
     python3 -I tools/broker-retrieval/t212_fetch.py ISA|TRD FROM TO [REPORT_ID]   # dates YYYY-MM-DD, TO inclusive
     python3 -I tools/broker-retrieval/ibkr_flex_structure.py <report.csv> [<manual.csv>]
     python3 -I tools/broker-retrieval/t212_structure.py <report.csv> [<manual.csv>]
@@ -39,6 +52,18 @@ anyone else can read, never print or log credentials, and send them only over HT
 Reports are saved read-only under `~/holdingshub-evidence/reports/` (outside Git). The structure
 checkers print structure only (sections, columns, counts, date ranges), never amounts, symbols,
 IDs or account aliases. With a second file they compare the retrieved and manual reports.
+
+**IBKR automation mode** (`--role`):
+- The report must begin with a BOF record naming the expected query ("HoldingsHub Export v2" or
+  "HoldingsHub Control"); otherwise nothing is saved (catches swapped or wrong query ids).
+- A report containing the token is refused, not saved.
+- `--out-dir` must be an existing owner-only (700) real folder; default
+  `~/holdingshub-evidence/reports/ibkr-flex/<role>/`. Files are created exclusively and made read-only.
+- `--json`: the last stdout line is one JSON object (path, sha256, bytes, lines, request and receipt
+  times in UTC; or kind, code and message on failure). Progress goes to stderr.
+- Exit codes: `0` saved; `75` temporary (network, timeout, HTTP 5xx/429, IBKR busy or still generating):
+  retry later; `2` permanent (configuration, token or query rejected, wrong report): a person must act.
+  The feasibility mode uses the same codes (previously any failure was `1`).
 
 ## Account-mapping safeguards (both brokers caught us out once)
 1. **IBKR returns only the accounts saved with the Flex Query.** The portal lets you pick accounts at

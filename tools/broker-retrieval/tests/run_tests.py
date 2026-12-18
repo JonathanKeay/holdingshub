@@ -210,5 +210,172 @@ check("T212 credential script saves TRD file 600", r.returncode == 0 and stat.S_
 r = sh("set-t212-credentials.sh", "BOTH")
 check("T212 credential script rejects unknown account", r.returncode != 0)
 
+# ---------------------------------------------------------------- fetcher: automation mode (in-process, fake network)
+import contextlib, io, json, urllib.error
+
+TOKEN = "faketok1234567890abc"
+ENVL = lambda inner: ("<FlexStatementResponse timestamp='x'>" + inner + "</FlexStatementResponse>").encode()
+SEND_OK = ENVL("<Status>Success</Status><ReferenceCode>999</ReferenceCode>"
+               "<Url>https://gdcdyn.interactivebrokers.com/Universal/servlet/FlexStatementService.GetStatement</Url>")
+send_fail = lambda code: ENVL(f"<Status>Fail</Status><ErrorCode>{code}</ErrorCode><ErrorMessage>msg {code}</ErrorMessage>")
+get_wait = lambda code: ENVL(f"<Status>Warn</Status><ErrorCode>{code}</ErrorCode><ErrorMessage>wait</ErrorMessage>")
+V2_BODY = b'"BOF","U0000001","HoldingsHub Export v2","5","2025-12-18","2026-12-17","2026-12-18;10:16:01","100","100"\n"EOF"'
+CTL_BODY = b'"BOF","U0000001","HoldingsHub Control","3","2026-12-17","2026-12-17","2026-12-18;10:16:12","100","100"\n"EOF"'
+ORIG_BODY = b'"ClientAccountID","AccountAlias"\n"a","b"\n'
+
+
+class FakeResp:
+    def __init__(self, b): self.b = b
+    def read(self): return self.b
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+
+
+def fetch_env(home):
+    """A fresh fetcher module bound to a fake HOME with owner-only config."""
+    m = load("ibkr_flex_fetch")
+    conf = os.path.join(home, ".config", "holdingshub-dev")
+    os.makedirs(conf, mode=0o700, exist_ok=True)
+    m.CONF_DIR = conf
+    m.CRED = os.path.join(conf, "ibkr-flex.env")
+    m.QUERIES = os.path.join(conf, "ibkr-flex-queries.env")
+    m.EVIDENCE_DIR = os.path.join(home, "evidence", "ibkr-flex")
+    with open(m.CRED, "w") as f:
+        f.write(f"IBKR_FLEX_TOKEN={TOKEN}\nIBKR_FLEX_QUERY_ID=111111\n")
+    os.chmod(m.CRED, 0o600)
+    with open(m.QUERIES, "w") as f:
+        f.write("IBKR_FLEX_QUERY_V2=2222222\nIBKR_FLEX_QUERY_CONTROL=3333333\nIBKR_FLEX_TOKEN_EXPIRES=\n")
+    os.chmod(m.QUERIES, 0o600)
+    return m
+
+
+def fake_run(m, argv, responses):
+    """Run m.run with urlopen replaced by a scripted sequence; returns (code, res, calls, sleeps)."""
+    calls, sleeps, seq = [], [], list(responses)
+    real = m.urllib.request.urlopen
+
+    def fake(req, timeout=None):
+        calls.append(req.full_url)
+        r = seq.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return FakeResp(r)
+    m.urllib.request.urlopen = fake
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            code, res, _ = m.run(argv, log=lambda *_: None, sleep=sleeps.append)
+    finally:
+        m.urllib.request.urlopen = real
+    return code, res, calls, sleeps
+
+
+def outdir(name):
+    d = os.path.join(T, name)
+    os.makedirs(d, mode=0o700)
+    return d
+
+
+def http_err(code):
+    return urllib.error.HTTPError("https://x.interactivebrokers.com", code, "e", {}, None)
+
+
+FH = os.path.join(T, "fetchhome")
+m = fetch_env(FH)
+od = outdir("out-v2")
+code, res, calls, sleeps = fake_run(m, ["--role", "v2", "--out-dir", od], [SEND_OK, V2_BODY])
+saved = res.get("path", "")
+check("fetch v2: saved, exit 0", code == 0 and res["ok"] and os.path.dirname(saved) == od, str(res))
+check("fetch v2: file read-only 0400, bytes unchanged",
+      os.path.exists(saved) and stat.S_IMODE(os.stat(saved).st_mode) == 0o400 and open(saved, "rb").read() == V2_BODY)
+check("fetch v2: sha256 and timestamps reported", res.get("sha256") == __import__("hashlib").sha256(V2_BODY).hexdigest()
+      and res.get("requested_utc", "").endswith("Z") and res.get("received_utc", "").endswith("Z"))
+check("fetch v2: query id from queries file (q=2222222), not the credentials file", "q=2222222" in calls[0] and "111111" not in calls[0])
+check("fetch v2: only https IBKR hosts contacted", all(c.startswith("https://") and ".interactivebrokers.com/" in c for c in calls))
+check("fetch v2: result has no token", TOKEN not in json.dumps(res))
+
+code, res, calls, _ = fake_run(m, ["--role", "control", "--out-dir", outdir("out-ctl")], [SEND_OK, CTL_BODY])
+check("fetch control: saved, q=3333333", code == 0 and "q=3333333" in calls[0] and res["path"].endswith(".csv")
+      and "ibkr-control-" in res["path"], str(res))
+
+code, res, _, sleeps = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-wait")], [SEND_OK, get_wait("1019"), get_wait("1019"), V2_BODY])
+check("fetch: 'still generating' polled then saved", code == 0 and len(sleeps) == 3, str(res))
+
+code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-never")], [SEND_OK] + [get_wait("1019")] * m.POLL_MAX)
+check("fetch: never ready -> temporary (75), nothing saved", code == 75 and res["code"] == "not_ready" and not os.listdir(os.path.join(T, "out-never")), str(res))
+
+for c, want in (("1012", 2), ("1015", 2), ("1014", 2), ("1018", 75), ("1001", 75)):
+    code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir(f"out-send-{c}")], [send_fail(c)])
+    check(f"fetch: SendRequest code {c} -> exit {want}", code == want and not os.listdir(os.path.join(T, f"out-send-{c}")), str(res))
+code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-get-1003")], [SEND_OK, get_wait("1003")])
+check("fetch: GetStatement non-retryable code -> permanent", code == 2 and res["code"] == "ibkr_refused", str(res))
+
+for err, want, label in ((http_err(503), 75, "HTTP 503"), (http_err(429), 75, "HTTP 429"), (http_err(403), 2, "HTTP 403"),
+                         (urllib.error.URLError("connection reset"), 75, "network error"), (TimeoutError("timed out"), 75, "timeout")):
+    code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-" + label.replace(" ", ""))], [err])
+    check(f"fetch: {label} -> exit {want}", code == want, str(res))
+
+code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-leak")], [urllib.error.URLError(f"bad {TOKEN} here")])
+check("fetch: token scrubbed from error messages", TOKEN not in json.dumps(res) and "***" in res["message"], str(res))
+
+code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-swap")], [SEND_OK, CTL_BODY])
+check("fetch: control report under role v2 refused (wrong_report), nothing saved",
+      code == 2 and res["code"] == "wrong_report" and not os.listdir(os.path.join(T, "out-swap")), str(res))
+code, res, _, _ = fake_run(m, ["--role", "control", "--out-dir", outdir("out-orig")], [SEND_OK, ORIG_BODY])
+check("fetch: non-BOF report under a role refused, nothing saved",
+      code == 2 and res["code"] == "wrong_report" and not os.listdir(os.path.join(T, "out-orig")), str(res))
+code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-tok")], [SEND_OK, V2_BODY + TOKEN.encode()])
+check("fetch: report containing the token refused under a role, nothing saved",
+      code == 2 and res["code"] == "token_in_report" and not os.listdir(os.path.join(T, "out-tok")), str(res))
+
+code, res, _, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-leak2")],
+                          [ENVL(f"<Status>Fail</Status><ErrorCode>1012</ErrorCode><ErrorMessage>echo {TOKEN}</ErrorMessage>")])
+check("fetch: token scrubbed from an IBKR error message (outer scrub)", code == 2 and TOKEN not in json.dumps(res), str(res))
+evil = ENVL("<Status>Success</Status><ReferenceCode>1</ReferenceCode><Url>http://example.invalid/steal</Url>")
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", outdir("out-evil")], [evil])
+check("fetch: non-IBKR statement URL refused before any request with the token", code == 2 and res["code"] == "unsafe_url" and len(calls) == 1, str(res))
+
+code, res, calls, _ = fake_run(m, [], [SEND_OK, ORIG_BODY])
+check("fetch feasibility mode unchanged: original query id, evidence folder, ibkr-flex-*.csv",
+      code == 0 and "q=111111" in calls[0] and os.path.dirname(res["path"]) == m.EVIDENCE_DIR
+      and os.path.basename(res["path"]).startswith("ibkr-flex-") and res["role"] is None, str(res))
+code, res, _, _ = fake_run(m, ["--role", "v2"], [SEND_OK, V2_BODY])
+check("fetch role default folder is <evidence>/ibkr-flex/<role>, 700",
+      code == 0 and os.path.dirname(res["path"]) == os.path.join(m.EVIDENCE_DIR, "v2")
+      and stat.S_IMODE(os.stat(os.path.join(m.EVIDENCE_DIR, "v2")).st_mode) == 0o700, str(res))
+
+bad = os.path.join(T, "out-open"); os.makedirs(bad); os.chmod(bad, 0o755)
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", bad], [])
+check("fetch: group/world-readable output folder refused before any request", code == 2 and res["code"] == "out_dir" and not calls, str(res))
+link = os.path.join(T, "out-link"); os.symlink(od, link)
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", link], [])
+check("fetch: output folder that is a link refused", code == 2 and res["code"] == "out_dir" and not calls, str(res))
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", os.path.join(T, "nope")], [])
+check("fetch: missing output folder refused", code == 2 and res["code"] == "out_dir" and not calls, str(res))
+for argv, label in ((["--role", "x"], "unknown role"), (["--out-dir", od], "--out-dir without role"), (["--bogus"], "unknown option")):
+    code, res, calls, _ = fake_run(m, argv, [])
+    check(f"fetch: {label} refused (usage, exit 2)", code == 2 and res["code"] == "usage" and not calls, str(res))
+
+os.chmod(m.QUERIES, 0o644)
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", od], [])
+check("fetch: group/world-readable queries file refused", code == 2 and res["code"] == "config_permissions" and not calls, str(res))
+with open(m.QUERIES, "w") as f:
+    f.write("IBKR_FLEX_QUERY_V2=abc\n")
+os.chmod(m.QUERIES, 0o600)
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", od], [])
+check("fetch: non-numeric query id refused", code == 2 and res["code"] == "config_incomplete" and not calls, str(res))
+code, res, calls, _ = fake_run(m, ["--role", "control", "--out-dir", od], [])
+check("fetch: missing control query id refused", code == 2 and res["code"] == "config_incomplete" and not calls, str(res))
+os.remove(m.QUERIES)
+code, res, calls, _ = fake_run(m, ["--role", "v2", "--out-dir", od], [])
+check("fetch: missing queries file refused", code == 2 and res["code"] == "config_missing" and not calls, str(res))
+
+r = py("ibkr_flex_fetch.py", "--role", "v2", "--json")
+try:
+    j = json.loads(r.stdout.strip().splitlines()[-1])
+except Exception:
+    j = {}
+check("fetch CLI --json: last line is JSON, permanent failure exit 2 without credentials",
+      r.returncode == 2 and j.get("ok") is False and j.get("kind") == "permanent", r.stdout + r.stderr)
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)
