@@ -6,7 +6,8 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import ImportPage from '../../src/app/import/page';
 import NewTickersPanel from '../../src/app/import/NewTickersPanel';
-import { BrokerPreviewDetails } from '../../src/app/import/BrokerReportImport';
+import BrokerReportImport, { BrokerPreviewDetails } from '../../src/app/import/BrokerReportImport';
+import { formatById, type BrokerFormat } from '../../src/lib/ingest/brokerImportView';
 import type { IbkrPreview } from '../../src/lib/ingest/ibkrImport';
 
 const noop = () => {};
@@ -184,5 +185,30 @@ describe('the IBKR preview', () => {
         reason: 'near_match', detail: null, transactionId: 't', differingFields: ['fee'] }] } });
     expect(html).toContain('<details class="mt-3 text-sm" open="">');
     expect(html).toContain('close to an existing transaction, but not identical (differs in: fee)');
+  });
+});
+
+describe('Preview latest retrieved report (Step 3)', () => {
+  it('the IBKR panel offers it, enabled without choosing a file; the CSV import does not', () => {
+    const html = renderToStaticMarkup(createElement(BrokerReportImport, { format: formatById('ibkr_flex') as BrokerFormat, file: null, firstLine: null, onImported: noop }));
+    expect(html).toMatch(/<button[^>]*data-testid="broker-preview-latest"[^>]*>Preview latest retrieved report<\/button>/);
+    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-testid="broker-preview-latest"/);
+    expect(html).toMatch(/<button disabled=""[^>]*>Preview Import<\/button>/); // the manual preview still needs a file
+    expect(renderToStaticMarkup(createElement(ImportPage))).not.toContain('Preview latest retrieved report');
+  });
+  it('a preview of the automated retrieval says when and how it was obtained, and that nothing is imported until confirmed', () => {
+    const html = renderToStaticMarkup(createElement(BrokerPreviewDetails, {
+      preview: { ...base, report: { sha256: 'd'.repeat(64), filename: 'IBKR automated retrieval 2026-12-18T15:32:35Z' },
+        retrieved: { receivedAtUtc: '2026-12-18T15:32:35Z', retrieval: 're_served', generated: '2026-12-18;10:16:06', period: { from: '2025-12-18', to: '2026-12-17' } } },
+      acceptStatedCoverage: false, busy: false, onToggleAcceptStated: noop }));
+    expect(html).toContain('data-testid="broker-retrieved"');
+    expect(html).toContain('Retrieved automatically by HoldingsHub on 18/12/2026, 15:32:35 UTC');
+    expect(html).toContain('2026-12-18 10:16:06 US Eastern time');
+    expect(html).toContain('re-served a report it had already generated');
+    expect(html).toContain('nothing is imported until you confirm');
+  });
+  it('an uploaded report\'s preview has no retrieval notice', () => {
+    const html = renderToStaticMarkup(createElement(BrokerPreviewDetails, { preview: base, acceptStatedCoverage: false, busy: false, onToggleAcceptStated: noop }));
+    expect(html).not.toContain('broker-retrieved');
   });
 });

@@ -9,6 +9,20 @@
 //   POST ?broker=IBKR&stage=create_assets  JSON: sha256, confirmedTickers, manualTickerMetadata
 //   POST ?broker=IBKR&stage=acknowledge    JSON: sha256, fingerprint, items, note
 //   POST ?broker=IBKR&stage=confirm        JSON: sha256, fingerprint, runId, filename?
+//   POST ?broker=IBKR&stage=preview_latest JSON: expectedSha256?
+//        The report the automated job retrieved last (§17 "Preview latest
+//        retrieved report"), read from the protected store (SHA-256
+//        re-checked) and previewed exactly like an upload. It never confirms:
+//        importing it is the same manual Confirm as for an uploaded report.
+//        With expectedSha256 (a repeat preview of the same report), a newer
+//        retrieval in the meantime is refused (409) rather than swapped in.
+//        OWNER ONLY: the record names the user the report was retrieved for;
+//        only that signed-in user is served, identified by auth.getUser()
+//        (the session token verified by the auth server, not just the
+//        session cookie); a session that cannot be verified gets 401. Anyone else, a record without a
+//        valid owner, or an unreadable record gets exactly the same reply as
+//        "none retrieved" (404 NOT_AVAILABLE): no content, no metadata and no
+//        sign that a report exists. The reason is logged on the server only.
 //
 // The report's period comes from the report itself (HoldingsHub Export v2
 // header); any `from`/`to` sent is ignored. Day boundaries are evaluated by
@@ -19,7 +33,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { getSupabaseServerClient } from '@/lib/supabase-server';
 import { safe } from '@/lib/importTransactions';
-import { storeReport, ReportStoreError } from '@/lib/ingest/reportStore';
+import { storeReport, ReportStoreError, readLatestRetrieved, readStoredReport } from '@/lib/ingest/reportStore';
 import {
   previewIbkrImport, confirmIbkrImport, acknowledgeIbkrReviewItems, createIbkrAssets,
 } from '@/lib/ingest/ibkrImport';
@@ -30,6 +44,9 @@ export const dynamic = 'force-dynamic';
 const json = (body: unknown, status = 200) => NextResponse.json(safe(body), { status });
 
 const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+
+/** The one reply for "no latest retrieved report for you", whatever the reason. */
+const NOT_AVAILABLE = { code: 'no_retrieved_report', message: 'No automatically retrieved report is available.' };
 
 export async function POST(req: NextRequest) {
   try {
@@ -82,6 +99,35 @@ export async function POST(req: NextRequest) {
         acceptStatedCoverage: body.acceptStatedCoverage === true,
       } };
 
+    if (stage === 'preview_latest') {
+      // Verified identity before anything about the record is read.
+      const { data: verified, error: verifyError } = await sessionClient.auth.getUser();
+      if (verifyError || !verified?.user || verified.user.id !== userId) return json({ message: 'unauthorized' }, 401);
+      let latest;
+      try {
+        latest = await readLatestRetrieved('ibkr-v2');
+      } catch (e) {
+        if (!(e instanceof ReportStoreError)) throw e;
+        // Unsafe, damaged or owner-less record: nobody is served, and nothing about it is disclosed.
+        console.error(`Latest retrieved report record refused (${e.code}): ${e.message}`);
+        latest = null;
+      }
+      if (!latest || latest.ownerUserId !== userId) return json(NOT_AVAILABLE, 404);
+      let bytes: Uint8Array;
+      try {
+        const expected = str(body.expectedSha256);
+        if (expected && expected !== latest.sha256) {
+          return json({ code: 'newer_report', message: 'A newer report has been retrieved since this preview. Preview the latest retrieved report again.' }, 409);
+        }
+        bytes = new Uint8Array(await readStoredReport({ sha256: latest.sha256 }));
+      } catch (e) {
+        if (e instanceof ReportStoreError) return json({ code: e.code, message: `The latest retrieved report could not be read safely: ${e.message}. Nothing was imported.` }, 500);
+        throw e;
+      }
+      const out = await previewIbkrImport({ ...common,
+        report: { bytes, sha256: latest.sha256, filename: `IBKR automated retrieval ${latest.receivedAtUtc}` } });
+      return json({ ...out, retrieved: { receivedAtUtc: latest.receivedAtUtc, retrieval: latest.retrieval, generated: latest.generated, period: latest.period } });
+    }
     if (stage === 'create_assets') {
       const out = await createIbkrAssets({ ...common, reportSha256: str(body.sha256),
         confirmedTickers: Array.isArray(body.confirmedTickers) ? body.confirmedTickers : [],

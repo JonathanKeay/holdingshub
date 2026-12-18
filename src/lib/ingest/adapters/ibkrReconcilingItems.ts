@@ -74,3 +74,35 @@ export const IBKR_APPROVED_ITEMS: IbkrApprovedItems = {
   cashItemsCompleteThrough: IBKR_CASH_ITEMS_COMPLETE_THROUGH,
   fxQuantity: IBKR_APPROVED_FX_QUANTITY_ITEMS,
 };
+
+/**
+ * The accepted starting point of automated reconciliation (§17 Step 2
+ * decision, 2026-12-18): IBKR's ending cash per currency on 16 December 2026,
+ * from the independently reconciled Activity Statements (ISA 5eb00347d70b,
+ * TRD fce7f195d2da). Keyed by portfolio import name. Part 1 rebuilds every
+ * currency balance from here. Only a BINDING reconciliation accepted in auto
+ * mode may later replace it (Step 5); observe runs never move it.
+ *
+ * acceptedResiduals: the full unrounded Part 2 residuals of the accepted Step 2
+ * reconciliation (D = 17 December 2026), the reference for "change since the
+ * last accepted reconciliation" on every run.
+ */
+export type IbkrReconciliationStart = {
+  date: string;
+  source: string;
+  balances: Record<string, Record<string, string>>;
+  acceptedResiduals: { reconciliationDate: string; residuals: Record<string, Record<string, string>> };
+};
+
+export const IBKR_RECONCILIATION_START: IbkrReconciliationStart = {
+  date: '2026-12-16',
+  source: 'Activity Statements 16 Dec 2026 (ISA 5eb00347d70b, TRD fce7f195d2da); accepted as the automation starting point 2026-12-18',
+  balances: {
+    'IBKR ISA STK': { GBP: '589.31185981', USD: '0' },
+    'IBKR TRD STK': { GBP: '5.827464773', USD: '1010.674184979' },
+  },
+  acceptedResiduals: {
+    reconciliationDate: '2026-12-17',
+    residuals: { 'IBKR ISA STK': { GBP: '-0.000011075' }, 'IBKR TRD STK': { GBP: '-0.000000839' } },
+  },
+};

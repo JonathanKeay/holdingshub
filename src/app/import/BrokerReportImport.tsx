@@ -9,6 +9,11 @@
 // confirmation and presents the server's answer. A confirm whose outcome is not known is remembered in the browser
 // with its run id, so it can only be repeated with that same run id, and no
 // new confirm is possible until it is resolved.
+//
+// "Preview latest retrieved report" (broker ingestion step 4, Step 3) previews
+// the report the automated job retrieved last, from the protected store,
+// through exactly the same preview, asset creation and manual Confirm as an
+// uploaded report. Nothing is imported until the user confirms.
 
 import { useEffect, useState } from 'react';
 import type { IbkrPreview } from '../../lib/ingest/ibkrImport';
@@ -102,6 +107,16 @@ export function BrokerPreviewDetails({
 
       {preview.report.filename && (
         <div className="text-sm text-foreground/70 mb-2" style={{ wordBreak: 'break-all' }}>Report: {preview.report.filename}</div>
+      )}
+
+      {preview.retrieved && (
+        <div className="text-sm text-foreground/70 mb-2" data-testid="broker-retrieved">
+          Retrieved automatically by HoldingsHub on {new Date(preview.retrieved.receivedAtUtc).toLocaleString('en-GB', { timeZone: 'UTC' })} UTC
+          {' '}(IBKR generated it {preview.retrieved.generated.replace(';', ' ')} US Eastern time
+          {preview.retrieved.retrieval === 're_served' ? '; IBKR re-served a report it had already generated that day'
+            : preview.retrieved.retrieval === 'fresh' ? '; freshly generated' : ''}).
+          {' '}It has not been imported: nothing is imported until you confirm.
+        </div>
       )}
 
       {preview.stop && (
@@ -299,6 +314,8 @@ export default function BrokerReportImport({
   const [manualMeta, setManualMeta] = useState<ManualMeta>({});
   const [pending, setPending] = useState<PendingRun | null>(null);
   const [outcome, setOutcome] = useState<OutcomeView | null>(null);
+  /** Where the current preview's report came from: the chosen file, or the automated job's latest retrieval. */
+  const [source, setSource] = useState<'file' | 'latest'>('file');
   const busy = submitting !== null;
   const route = (stage: string) => `/api/import-broker?broker=${encodeURIComponent(format.broker)}&stage=${stage}`;
 
@@ -316,6 +333,7 @@ export default function BrokerReportImport({
   // A different file starts again: its own preview and its own confirmations.
   useEffect(() => {
     invalidate(file ? 'new_file' : 'file_cleared');
+    setSource('file');
     setAcceptStatedCoverage(false);
     setConfirmedTickers({});
     setManualMeta({});
@@ -325,17 +343,26 @@ export default function BrokerReportImport({
   const fileProblem = brokerFileProblem(format, firstLine);
   const canPreview = Boolean(file) && firstLine !== null && !fileProblem && !busy;
 
-  async function runPreview(conf: { acceptStatedCoverage: boolean }) {
-    if (!file) return;
+  /** `repeat`: the same report previewed again (after a confirmation change or asset creation). */
+  async function runPreview(conf: { acceptStatedCoverage: boolean }, from: 'file' | 'latest' = source, repeat = false) {
+    if (from === 'file' && !file) return;
+    // A repeat preview of the latest retrieved report must be of the same report (the server refuses a newer one).
+    const expectedSha256 = repeat && from === 'latest' && preview ? preview.report.sha256 : undefined;
+    setSource(from);
     setSubmitting('preview');
     setStatus('Previewing...');
     setOutcome(null);
     setPreview(null);
     try {
-      const form = new FormData();
-      form.append('file', file);
-      if (conf.acceptStatedCoverage) form.append('acceptStatedCoverage', 'true');
-      const reply = await post(route('preview'), form, false);
+      let reply: ConfirmReply;
+      if (from === 'latest') {
+        reply = await post(route('preview_latest'), JSON.stringify({ acceptStatedCoverage: conf.acceptStatedCoverage, ...(expectedSha256 ? { expectedSha256 } : {}) }), true);
+      } else {
+        const form = new FormData();
+        form.append('file', file!);
+        if (conf.acceptStatedCoverage) form.append('acceptStatedCoverage', 'true');
+        reply = await post(route('preview'), form, false);
+      }
       if (reply.networkError || !reply.httpStatus || reply.httpStatus >= 400 || !reply.body?.status) {
         const msg = reply.body?.message ?? reply.networkError ?? `HTTP ${reply.httpStatus}`;
         setStatus(`Preview failed: ${maskAccountNumbers(String(msg))}`);
@@ -354,12 +381,19 @@ export default function BrokerReportImport({
     }
   }
 
-  const handlePreview = () => runPreview({ acceptStatedCoverage });
+  // A confirmation belongs to one report: switching between the file and the latest retrieved report starts without it.
+  const handlePreview = () => {
+    const keep = source === 'file' && acceptStatedCoverage;
+    if (!keep) setAcceptStatedCoverage(false);
+    return runPreview({ acceptStatedCoverage: keep }, 'file');
+  };
+  // Always the newest retrieval, and its own confirmations.
+  const handlePreviewLatest = () => { setAcceptStatedCoverage(false); return runPreview({ acceptStatedCoverage: false }, 'latest'); };
 
   // The confirmation is part of the plan the user approves: changing it previews again.
   const toggleAcceptStated = (checked: boolean) => {
     setAcceptStatedCoverage(checked);
-    void runPreview({ acceptStatedCoverage: checked });
+    void runPreview({ acceptStatedCoverage: checked }, source, true);
   };
 
   async function handleCreateAssets() {
@@ -397,7 +431,7 @@ export default function BrokerReportImport({
     if (created) {
       setConfirmedTickers({});
       setManualMeta({});
-      await runPreview({ acceptStatedCoverage });
+      await runPreview({ acceptStatedCoverage }, source, true);
     }
   }
 
@@ -485,6 +519,13 @@ export default function BrokerReportImport({
           className={!canPreview ? disabledClasses : preview ? postPreviewClasses : normalClasses}>
           {submitting === 'preview' ? 'Previewing…' : 'Preview Import'}
         </button>
+
+        {format.broker === 'IBKR' && (
+          <button onClick={() => void handlePreviewLatest()} disabled={busy} data-testid="broker-preview-latest"
+            className={busy ? disabledClasses : preview && source === 'latest' ? postPreviewClasses : normalClasses}>
+            {submitting === 'preview' && source === 'latest' ? 'Previewing…' : 'Preview latest retrieved report'}
+          </button>
+        )}
 
         {preview?.status === 'needs_assets' && (
           <button onClick={() => void handleCreateAssets()} disabled={busy} className={busy ? disabledClasses : normalClasses}>

@@ -166,6 +166,8 @@ export type IbkrPreview = {
   /** Only from a real preview with a plan; null in a dry run (it can never be confirmed). */
   fingerprint: string | null;
   report: { sha256: string; filename: string | null };
+  /** Set by the route for "Preview latest retrieved report": how and when the automated job obtained this report. */
+  retrieved?: { receivedAtUtc: string; retrieval: 'fresh' | 're_served' | 'unknown'; generated: string; period: { from: string; to: string } };
   stop?: Stop;
   accounts?: { portfolioId: string; portfolio: string; /** Shortened account number (U…567). */ account: string }[];
   /** The report's own period (IBKR's header). */

@@ -39,7 +39,11 @@ export type IbkrReconOutcome = {
   /** 'stopped' when the reports could not be reconciled at all (see stop). */
   status: IbkrReconciliation['status'] | 'stopped';
   stop?: { code: string; message: string };
-  plan?: { status: string; counts: Record<string, number>; newRows: number; deferred: number };
+  plan?: {
+    status: string; counts: Record<string, number>; newRows: number; deferred: number;
+    /** The plan's fingerprint, and what the automated gates need (Step 3). */
+    fingerprint: string; portfolioIds: string[]; holds: string[]; hardStops: string[]; existingReview: number; newRowTypes: Record<string, number>;
+  };
   selfCheck?: { ok: boolean; differences: string[] };
   /** Binding only: the HoldingsHub figures equal the projection exactly. */
   bindingEqualsProjection?: { ok: boolean; differences: string[] };
@@ -83,8 +87,12 @@ async function reconcile(req: IbkrReconRequest, c: Common, figures: LedgerFigure
   });
 }
 
-const planSummary = (p: Common['plan']) => ({
+const planSummary = (p: Common['plan']): NonNullable<IbkrReconOutcome['plan']> => ({
   status: p.plan.status, counts: p.plan.counts, newRows: p.plan.newRows.length, deferred: p.plan.rows.filter((r) => r.outcome === 'deferred').length,
+  fingerprint: p.plan.fingerprint,
+  portfolioIds: p.portfolios.map((x) => x.id),
+  holds: p.plan.holds.map((h) => h.code), hardStops: p.plan.hardStops.map((h) => h.code), existingReview: p.plan.existingReview.length,
+  newRowTypes: p.plan.newRows.reduce<Record<string, number>>((m, r) => ({ ...m, [r.type]: (m[r.type] ?? 0) + 1 }), {}),
 });
 
 /**

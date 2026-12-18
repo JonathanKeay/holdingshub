@@ -23,6 +23,7 @@
 // round to the engine's figure.
 
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { createHash } from 'node:crypto';
 import { getPortfoliosWithHoldingsAndCash } from '@/lib/queries';
 import { applyCashTxn, newCashMap, type AssetMeta as SeriesAssetMeta, type Txn as SeriesTxn } from '@/lib/portfolio-series-cash';
 import { buildCommitRows } from '@/lib/ingest/commit';
@@ -230,4 +231,39 @@ export async function projectFigures(sb: SupabaseClient, portfolioIds: string[],
   const differences = compareFigures(current, live);
   const projected = newRows.length === 0 ? current : await figuresFromSnapshot(snapshot, asOf, projectedRows(newRows, nowMs));
   return { snapshot, current, projected, selfCheck: { ok: differences.length === 0, differences } };
+}
+
+// ---------------------------------------------------------------- data fingerprint (§17 skip rule; observe runs)
+
+/** JSON with object keys sorted at every level: the same rows always give the same text. */
+function canonical(v: unknown): string {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v ?? null);
+  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
+  const o = v as Record<string, unknown>;
+  return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
+}
+
+/**
+ * SHA-256 of every transaction row of the given portfolios and every transfer
+ * row linked to one of those transactions (all columns, as stored), read
+ * through `sb` (pass a read-only client). Any insert, edit or delete of such a
+ * row changes it. Fails closed.
+ */
+export async function dataFingerprint(sb: SupabaseClient, portfolioIds: string[], pageSize = 1000): Promise<{ sha256: string; transactions: number; transfers: number }> {
+  const ids = [...new Set(portfolioIds)].sort();
+  if (ids.length === 0) throw new LedgerError('no_portfolios', 'No portfolios to fingerprint.');
+  const transactions: Row[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const r = await sb.from('transactions').select('*').in('portfolio_id', ids).order('id').range(from, from + pageSize - 1);
+    if (r.error || !r.data) throw new LedgerError('read_failed', 'The transactions could not be read.');
+    transactions.push(...r.data);
+    if (r.data.length < pageSize) break;
+  }
+  const t = await sb.from('transfers').select('*');
+  if (t.error || !t.data) throw new LedgerError('read_failed', 'The transfers could not be read.');
+  const txIds = new Set(transactions.map((x) => x.id));
+  const transfers = (t.data as Row[]).filter((x) => txIds.has(x.out_transaction_id) || txIds.has(x.in_transaction_id));
+  const byId = (a: Row, b: Row) => (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
+  const text = canonical({ portfolios: ids, transactions: [...transactions].sort(byId), transfers: [...transfers].sort(byId) });
+  return { sha256: createHash('sha256').update(text).digest('hex'), transactions: transactions.length, transfers: transfers.length };
 }

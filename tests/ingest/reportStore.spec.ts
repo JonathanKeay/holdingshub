@@ -8,6 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   storeReport, readStoredReport, reportStoreRoot, sha256Hex, ReportStoreError, REPORT_STORE_ENV,
+  writeLatestRetrieved, readLatestRetrieved, type LatestRetrieved,
 } from '@/lib/ingest/reportStore';
 
 const REPORT_A = Buffer.from('Header,Date,Type\nSYNTH,2026-01-02,BUY\n');
@@ -249,5 +250,63 @@ describe('readStoredReport (reprocessing)', () => {
     await fs.unlink(a.path);
     await fs.symlink(outside, a.path);
     expect(await code(readStoredReport({ sha256: a.sha256 }, { root }))).toBe('insecure_file');
+  });
+});
+
+describe('latest retrieved report record (automation, Step 3)', () => {
+  const rec = (sha256: string, o: Partial<LatestRetrieved> = {}): LatestRetrieved => ({
+    kind: 'ibkr-v2', sha256, receivedAtUtc: '2026-12-18T15:32:35Z', retrieval: 're_served', generated: '2026-12-18;10:16:06',
+    period: { from: '2025-12-18', to: '2026-12-17' }, attemptId: 'a1', ownerUserId: OWNER, ...o });
+  const OWNER = '00000000-0000-0000-0000-0000000000a1';
+
+  it('none recorded yet: null', async () => {
+    expect(await readLatestRetrieved('ibkr-v2', { root })).toBeNull();
+  });
+  it('records a stored report and reads it back; a later retrieval replaces the record, never a report', async () => {
+    const a = await storeReport(REPORT_A, { root });
+    await writeLatestRetrieved(rec(a.sha256), { root });
+    expect(await readLatestRetrieved('ibkr-v2', { root })).toEqual(rec(a.sha256));
+    const st = await fs.lstat(path.join(root, 'latest-ibkr-v2.json'));
+    expect(st.mode & 0o777).toBe(0o600);
+    const b = await storeReport(REPORT_B, { root });
+    await writeLatestRetrieved(rec(b.sha256, { retrieval: 'fresh' }), { root });
+    expect(await readLatestRetrieved('ibkr-v2', { root })).toMatchObject({ sha256: b.sha256, retrieval: 'fresh' });
+    expect((await fs.readdir(root)).sort()).toEqual([a.sha256, b.sha256, 'latest-ibkr-v2.json'].sort()); // no temporary file
+    expect(await readStoredReport({ sha256: a.sha256 }, { root })).toEqual(REPORT_A);
+  });
+  it('refuses to point at a report that is not stored, or an invalid record', async () => {
+    expect(await code(writeLatestRetrieved(rec(sha256Hex(REPORT_A)), { root }))).toBe('not_found');
+    const a = await storeReport(REPORT_A, { root });
+    expect(await code(writeLatestRetrieved(rec(a.sha256, { receivedAtUtc: 'yesterday' }), { root }))).toBe('invalid_request');
+    expect(await code(writeLatestRetrieved(rec('../../etc/passwd'), { root }))).toBe('invalid_request');
+    expect(await readLatestRetrieved('ibkr-v2', { root })).toBeNull();
+  });
+  it('the record must name a valid owner: refused when written without one, and when read without one', async () => {
+    const a = await storeReport(REPORT_A, { root });
+    const { ownerUserId: _omit, ...noOwner } = rec(a.sha256);
+    expect(await code(writeLatestRetrieved(noOwner as LatestRetrieved, { root }))).toBe('invalid_request');
+    expect(await code(writeLatestRetrieved(rec(a.sha256, { ownerUserId: 'not-a-user-id' }), { root }))).toBe('invalid_request');
+    expect(await readLatestRetrieved('ibkr-v2', { root })).toBeNull();
+    // A record left without an owner (e.g. written before this rule) is refused, never served.
+    await fs.writeFile(path.join(root, 'latest-ibkr-v2.json'), JSON.stringify(noOwner), { mode: 0o600 });
+    expect(await code(readLatestRetrieved('ibkr-v2', { root }))).toBe('integrity_failure');
+    await writeLatestRetrieved(rec(a.sha256), { root });
+    expect((await readLatestRetrieved('ibkr-v2', { root }))!.ownerUserId).toBe(OWNER);
+  });
+  it('refuses a record open to others, a link, or a damaged record', async () => {
+    const a = await storeReport(REPORT_A, { root });
+    await writeLatestRetrieved(rec(a.sha256), { root });
+    const f = path.join(root, 'latest-ibkr-v2.json');
+    await fs.chmod(f, 0o644);
+    expect(await code(readLatestRetrieved('ibkr-v2', { root }))).toBe('insecure_file');
+    await fs.chmod(f, 0o600);
+    await fs.writeFile(f, JSON.stringify({ ...rec(a.sha256), sha256: 'not-a-sha' }));
+    expect(await code(readLatestRetrieved('ibkr-v2', { root }))).toBe('integrity_failure');
+    await fs.writeFile(f, '{');
+    expect(await code(readLatestRetrieved('ibkr-v2', { root }))).toBe('integrity_failure');
+    await fs.rm(f);
+    await fs.symlink(path.join(root, a.sha256), f);
+    expect(await code(readLatestRetrieved('ibkr-v2', { root }))).toBe('insecure_file');
+    expect(await code(writeLatestRetrieved(rec(a.sha256), { root }))).toBe('insecure_file');
   });
 });

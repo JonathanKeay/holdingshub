@@ -190,3 +190,96 @@ export async function readStoredReport(
   }
   return readVerified(file, ref.sha256, opts.maxBytes ?? MAX_REPORT_BYTES);
 }
+
+// ---------------------------------------------------------------- latest retrieved report (automation; §17 "Preview latest retrieved report")
+//
+// The automated job records which report it retrieved last, so the import page
+// can preview that report without the user downloading it again. The pointer
+// is a small JSON file with a FIXED name in the store folder; it names a
+// stored report by SHA-256 only. It is replaced atomically on each retrieval
+// (the reports themselves are still never overwritten). Reading it refuses
+// anything but a plain, owner-only file with a valid record, and the report it
+// names is read through readStoredReport (SHA-256 re-checked).
+//
+// The record names its OWNER (the user the job retrieved it for). A record
+// without a valid owner is refused when read. The import route serves it only
+// to that user (src/app/api/import-broker/route.ts, stage preview_latest).
+
+export type LatestRetrievedKind = 'ibkr-v2';
+const LATEST_FILES: Record<LatestRetrievedKind, string> = { 'ibkr-v2': 'latest-ibkr-v2.json' };
+const MAX_POINTER_BYTES = 4096;
+
+export type LatestRetrieved = {
+  kind: LatestRetrievedKind;
+  sha256: string;
+  /** When the job received the report (UTC, ISO). */
+  receivedAtUtc: string;
+  /** 'fresh': generated during that retrieval; 're_served': IBKR returned a report it had already generated; 'unknown': not established. */
+  retrieval: 'fresh' | 're_served' | 'unknown';
+  /** IBKR's generation time as written in the report header (US Eastern). */
+  generated: string;
+  period: { from: string; to: string };
+  /** The observe/auto attempt that retrieved it. */
+  attemptId: string;
+  /** The HoldingsHub user the report was retrieved for: the only user who may preview it. */
+  ownerUserId: string;
+};
+
+const ISO_INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/;
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const USER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function validLatest(o: unknown, kind: LatestRetrievedKind): LatestRetrieved | null {
+  if (!o || typeof o !== 'object') return null;
+  const r = o as Record<string, unknown>;
+  const period = r.period as Record<string, unknown> | undefined;
+  if (r.kind !== kind || typeof r.sha256 !== 'string' || !SHA256_RE.test(r.sha256)) return null;
+  if (typeof r.receivedAtUtc !== 'string' || !ISO_INSTANT_RE.test(r.receivedAtUtc)) return null;
+  if (r.retrieval !== 'fresh' && r.retrieval !== 're_served' && r.retrieval !== 'unknown') return null;
+  if (typeof r.generated !== 'string' || r.generated.length > 40 || typeof r.attemptId !== 'string' || r.attemptId.length > 64) return null;
+  if (typeof r.ownerUserId !== 'string' || !USER_ID_RE.test(r.ownerUserId)) return null;
+  if (!period || typeof period.from !== 'string' || typeof period.to !== 'string' || !ISO_DATE_RE.test(period.from) || !ISO_DATE_RE.test(period.to)) return null;
+  return { kind, sha256: r.sha256, receivedAtUtc: r.receivedAtUtc, retrieval: r.retrieval, generated: r.generated,
+    period: { from: period.from, to: period.to }, attemptId: r.attemptId, ownerUserId: r.ownerUserId };
+}
+
+/** Records the latest retrieved report. The report must already be stored (verified here first). */
+export async function writeLatestRetrieved(record: LatestRetrieved, opts: StoreOptions = {}): Promise<void> {
+  const valid = validLatest(record, record.kind);
+  if (!valid) throw new ReportStoreError('invalid_request', 'Invalid latest-retrieved record.');
+  await readStoredReport({ sha256: valid.sha256 }, opts); // must name an intact stored report
+  const root = await reportStoreRoot(opts);
+  const target = path.join(root, LATEST_FILES[valid.kind]);
+  const existing = await fs.lstat(target).catch(() => null);
+  if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new ReportStoreError('insecure_file', 'The latest-retrieved record is not a plain file.');
+  const tmp = path.join(root, `.tmp-latest-${randomUUID()}`);
+  try {
+    const fh = await fs.open(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
+    try { await fh.writeFile(JSON.stringify(valid)); await fh.sync(); } finally { await fh.close(); }
+    await fs.rename(tmp, target); // atomic replacement of the pointer only
+  } finally {
+    await fs.unlink(tmp).catch(() => {});
+  }
+  await fsyncDir(root);
+}
+
+/** The latest retrieved report's record, or null when none has been recorded. Refuses an unsafe or malformed record. */
+export async function readLatestRetrieved(kind: LatestRetrievedKind, opts: StoreOptions = {}): Promise<LatestRetrieved | null> {
+  const root = await reportStoreRoot(opts);
+  const file = path.join(root, LATEST_FILES[kind]);
+  const st = await fs.lstat(file).catch(() => null);
+  if (!st) return null;
+  if (!st.isFile() || st.isSymbolicLink()) throw new ReportStoreError('insecure_file', 'The latest-retrieved record is not a plain file.');
+  if (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) throw new ReportStoreError('insecure_file', 'The latest-retrieved record is not owner-only.');
+  if (st.size > MAX_POINTER_BYTES) throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is too large.');
+  const fh = await fs.open(file, fsc.O_RDONLY | fsc.O_NOFOLLOW).catch(() => {
+    throw new ReportStoreError('insecure_file', 'The latest-retrieved record could not be opened safely.');
+  });
+  let text: string;
+  try { text = await fh.readFile('utf8'); } finally { await fh.close(); }
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is not valid.'); }
+  const valid = validLatest(parsed, kind);
+  if (!valid) throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is not valid.');
+  return valid;
+}
