@@ -392,7 +392,8 @@ export function reconcileIbkr(input: IbkrReconInput): IbkrReconciliation {
     const detected = detectLatePostedItems(v, input.approved.cashItemsCompleteThrough, D);
     for (const u of detected.unexplained) issue('mismatch', 'late_fx_posting_unexplained', name, `Part 4: ${u}; it cannot be itemised.`);
     for (const it of detected.items) {
-      const known = input.approved.cash.find((x) => x.portfolio === name && x.date === it.date && eq(dec(x.amount), dec(it.amount)));
+      const known = input.approved.cash.find((x) => x.portfolio === name && x.date === it.date && eq(dec(x.amount), dec(it.amount))
+        && (x.detectedId === undefined || x.detectedId === it.id));
       if (known) continue; // already among the approved standing items
       items.push(it);
       result.newItems.push(it);

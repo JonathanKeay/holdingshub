@@ -12,12 +12,13 @@
 //           says the reports were replayed files (never retrieval evidence).
 //
 // Writes only: the report store (live), the latest-retrieved record (live),
+// the automation status record for the import page and banner (live; Step 4),
 // and the observe record + log in the state folder. Database access only
 // through the read-only client. No import, no run record, no notification,
 // no schedule (later steps).
 //
 // Usage:
-//   npx tsx tools/ibkr-automation/observe.ts [--config FILE] [--state-dir DIR]
+//   npx tsx tools/ibkr-automation/observe.ts [--config FILE] [--state-dir DIR] [--final-attempt]
 //   npx tsx tools/ibkr-automation/observe.ts --v2 FILE --control FILE [--config FILE] [--state-dir DIR]
 //
 // Configuration (owner-only file outside Git, default
@@ -27,6 +28,9 @@
 // Connection and report store: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY and
 // HOLDINGSHUB_REPORT_STORE from .env.local; the host must be the local DEV
 // stack. Values are never printed.
+//
+// --final-attempt marks the day's last scheduled attempt (a failure is then
+// shown in the app at once; otherwise only once the UK day has passed).
 //
 // Exit codes: 0 observe passed (auto mode would import or record nothing
 // new); 3 auto mode would pause; 4 auto mode would stop (including failed
@@ -172,7 +176,7 @@ async function main() {
   process.env.SUPABASE_SERVICE_ROLE_KEY = 'placeholder';
   const { createClient } = await import('@supabase/supabase-js');
   const { observeIbkr, maskAccountNumbers, OBSERVE_NOTICE } = await import('../../src/lib/ingest/ibkrObserve');
-  const { storeReport, writeLatestRetrieved } = await import('../../src/lib/ingest/reportStore');
+  const { storeReport, writeLatestRetrieved, readAutomationStatus, writeAutomationStatus } = await import('../../src/lib/ingest/reportStore');
   const storeOpts = { root: env.store };
   if (!replay && !env.store) refuse('HOLDINGSHUB_REPORT_STORE is not set in .env.local.');
 
@@ -203,7 +207,7 @@ async function main() {
 
   if (retrievalFailure) {
     record = maskAccountNumbers({
-      kind: 'ibkr_observe_run', version: 1, mode: 'observe', binding: false, imported: 0, importRunId: null, notice: OBSERVE_NOTICE,
+      kind: 'ibkr_observe_run', version: 2, mode: 'observe', binding: false, imported: 0, importRunId: null, notice: OBSERVE_NOTICE,
       attemptId, startedAtUtc: startedAt.toISOString(), finishedAtUtc: new Date().toISOString(),
       retrievalFailure,
       reports: Object.fromEntries(Object.entries(reports).map(([k, v]) => [k, { sha256: v!.sha256, bytes: v!.bytes.length, source: v!.source }])),
@@ -229,6 +233,26 @@ async function main() {
   }
 
   const code = record.proposedOutcome.code;
+  // Step 4: the automation status for the import page and the banner (live attempts only; a replay is not an attempt).
+  if (!replay) {
+    let previousStatus: any = null;
+    try { previousStatus = await readAutomationStatus(storeOpts); } catch { previousStatus = null; } // an unsafe record is replaced
+    if (previousStatus && previousStatus.ownerUserId !== config.ownerUserId) previousStatus = null;
+    const passed = record.reconciliation?.status === 'ok' && !!record.reconciliationDate;
+    const finished = record.finishedAtUtc.replace(/\.\d{1,3}Z$/, 'Z');
+    const bothStored = !retrievalFailure && reports.v2 && reports.control;
+    await writeAutomationStatus({
+      kind: 'ibkr-automation-status', version: 1, ownerUserId: config.ownerUserId, mode: 'observe',
+      scope: { portfolios: config.portfolios },
+      lastAttempt: { attemptId, finishedAtUtc: finished, outcome: code,
+        reasons: (record.proposedOutcome.reasons ?? []).map((x: string) => String(x).toLowerCase().replace(/[^a-z0-9_.]/g, '_').slice(0, 64)).filter((x: string) => /^[a-z]/.test(x)).slice(0, 20),
+        reconciliationDate: record.reconciliationDate ?? null, projectionPassed: passed, finalOfDay: process.argv.includes('--final-attempt') },
+      lastProjectionPassed: passed ? { reconciliationDate: record.reconciliationDate, atUtc: finished, attemptId } : previousStatus?.lastProjectionPassed ?? null,
+      reports: bothStored ? { v2Sha256: reports.v2!.sha256, controlSha256: reports.control!.sha256, receivedAtUtc: reports.control!.receivedUtc!.replace(/\.\d{1,3}Z$/, 'Z') }
+        : previousStatus?.reports ?? null,
+    }, storeOpts);
+    record.automationStatusRecorded = true;
+  }
   exitCode = code === 'would_import' || code === 'would_record_nothing_new' ? EXIT.passed : code === 'would_pause' ? EXIT.pause : EXIT.stop;
   const recordFile = path.join(recordsDir, `${stamp(startedAt)}-${attemptId.slice(0, 8)}.json`);
   writeOnce(recordFile, JSON.stringify(record, null, 1) + '\n');
@@ -267,6 +291,9 @@ async function main() {
   if (record.dataFingerprint) out.push(`Data fingerprint: ${record.dataFingerprint.unchanged === true ? 'unchanged during the attempt' : record.dataFingerprint.unchanged === false ? 'CHANGED during the attempt' : 'not taken'}`);
   out.push(`PROPOSED OUTCOME (observe only): ${record.proposedOutcome.code} — ${record.proposedOutcome.summary}`);
   if (record.latestRetrievedRecorded) out.push('The v2 report is now the "latest retrieved report" for the import page preview.');
+  if (record.automationStatusRecorded) out.push('The automation status for the import page was updated.');
+  if (record.pause?.paused) out.push(`Automation is PAUSED (${record.pause.reasonCode}): auto mode would not import until the owner resumes it.`);
+  for (const i of record.newItems ?? []) out.push(`Item needing approval: ${i.kind} ${i.portfolio} ${i.kind === 'fx_quantity' ? `${i.currency} ${i.previous} -> ${i.discrepancy}` : `${i.date} ${i.amount}`} (fingerprint ${i.fingerprint.slice(0, 12)})`);
   out.push(`Record: ${recordFile}`);
   console.log(out.join('\n'));
   process.exit(exitCode);

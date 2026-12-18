@@ -167,7 +167,11 @@ export type IbkrPreview = {
   fingerprint: string | null;
   report: { sha256: string; filename: string | null };
   /** Set by the route for "Preview latest retrieved report": how and when the automated job obtained this report. */
-  retrieved?: { receivedAtUtc: string; retrieval: 'fresh' | 're_served' | 'unknown'; generated: string; period: { from: string; to: string } };
+  retrieved?: {
+    receivedAtUtc: string; retrieval: 'fresh' | 're_served' | 'unknown'; generated: string; period: { from: string; to: string };
+    /** Step 4: the automation's latest projected reconciliation of exactly this report, if any (a projection, never a binding reconciliation). */
+    projection?: { passed: boolean; reconciliationDate: string | null; atUtc: string } | null;
+  };
   stop?: Stop;
   accounts?: { portfolioId: string; portfolio: string; /** Shortened account number (U…567). */ account: string }[];
   /** The report's own period (IBKR's header). */

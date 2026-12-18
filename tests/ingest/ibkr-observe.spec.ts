@@ -73,7 +73,9 @@ describe('observe run: success', () => {
     const r = await run();
     expect(r.proposedOutcome).toMatchObject({ code: 'would_import', newRows: 3 });
     expect(failedGates(r)).toEqual([]);
-    expect(r.gates.find((g) => g.name === 'automation_not_paused')!.result).toBe('not_evaluated');
+    expect(r.gates.find((g) => g.name === 'automation_not_paused')!.result).toBe('pass');
+    expect(r.pause).toMatchObject({ paused: false, pauseId: null });
+    expect(r.newItems).toEqual([]);
     // Clearly not an import, not binding.
     expect(r).toMatchObject({ mode: 'observe', binding: false, imported: 0, importRunId: null, notice: OBSERVE_NOTICE });
     expect(r.notice).toMatch(/nothing was imported/);
@@ -300,5 +302,59 @@ describe('helpers', () => {
     expect(b.sha256).not.toBe(a.sha256);
     db.t.transfers.push({ id: randomUUID(), status: 'matched', out_transaction_id: 'elsewhere', in_transaction_id: null });
     expect((await dataFingerprint(db.client(), [PISA, PTRD])).sha256).toBe(b.sha256); // unrelated transfer ignored
+  });
+});
+
+describe('Step 4: pause state, items needing approval and app approvals', () => {
+  const CHANGED_FX = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000001', recordedFor: D, approved: 'test' }] };
+  const pauseRow = (over: Record<string, unknown> = {}) => ({ id: '00000000-0000-0000-0000-0000000d0001', user_id: U, broker: 'IBKR', kind: 'pause', actor: 'owner',
+    follows: null, run_id: null, reason_code: 'manual', note: null, details: {}, created_at: '2026-04-01T10:00:00Z', ...over });
+
+  it('a recorded pause fails the pause gate (read-only), and the attempt would not import', async () => {
+    db.t.automation_decisions.push(pauseRow());
+    const before = db.snapshot();
+    const r = await run();
+    expect(r.gates.find((g) => g.name === 'automation_not_paused')!.result).toBe('fail');
+    expect(r.pause).toMatchObject({ paused: true, pauseId: '00000000-0000-0000-0000-0000000d0001', reasonCode: 'manual' });
+    expect(r.proposedOutcome).toMatchObject({ code: 'would_stop', reasons: ['automation_not_paused'] });
+    expect(r.reconciliation!.status).toBe('ok'); // still reconciles while paused
+    expect(db.snapshot()).toBe(before);
+  });
+  it('a pause followed by a resume is no longer in force', async () => {
+    db.t.automation_decisions.push(pauseRow(), pauseRow({ id: '00000000-0000-0000-0000-0000000d0002', kind: 'resume', follows: '00000000-0000-0000-0000-0000000d0001', reason_code: 'checked', note: 'n' }));
+    const r = await run();
+    expect(r.pause).toMatchObject({ paused: false, headId: '00000000-0000-0000-0000-0000000d0002' });
+    expect(r.proposedOutcome.code).toBe('would_import');
+  });
+  it('lists the exact item needing approval with its fingerprint; evaluating exactly that approval passes', async () => {
+    const r = await run({ approved: CHANGED_FX });
+    expect(r.proposedOutcome.code).toBe('would_pause');
+    expect(r.newItems).toEqual([expect.objectContaining({ kind: 'fx_quantity', portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0', previous: '0.000001', reconciliationDate: D })]);
+    expect(r.newItems[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
+    const ok = await run({ approved: CHANGED_FX, evaluateApprovals: r.newItems });
+    expect(ok.reconciliation!.status).toBe('ok');
+    expect(ok.newItems).toEqual([]);
+    expect(ok.proposedOutcome.code).toBe('would_import');
+    expect(ok.appApprovals).toEqual({ stored: 0, evaluated: 1 });
+    // A different value is not covered.
+    const wrong = await run({ approved: CHANGED_FX, evaluateApprovals: [{ ...r.newItems[0], discrepancy: '0.0000001' }] });
+    expect(wrong.reconciliation!.status).toBe('new_item');
+  });
+  it('approvals stored with a resume are used by later attempts', async () => {
+    const r = await run({ approved: CHANGED_FX });
+    db.t.automation_decisions.push(pauseRow({ reason_code: 'new_reconciling_item', actor: 'job' }),
+      pauseRow({ id: '00000000-0000-0000-0000-0000000d0002', kind: 'resume', follows: '00000000-0000-0000-0000-0000000d0001', reason_code: 'approved_items', note: 'n',
+        details: { approvedItems: r.newItems } }));
+    const later = await run({ approved: CHANGED_FX });
+    expect(later.appApprovals.stored).toBe(1);
+    expect(later.reconciliation!.status).toBe('ok');
+    expect(later.proposedOutcome.code).toBe('would_import');
+  });
+  it('a malformed stored approval stops the attempt (never ignored)', async () => {
+    db.t.automation_decisions.push(pauseRow(), pauseRow({ id: '00000000-0000-0000-0000-0000000d0002', kind: 'resume', follows: '00000000-0000-0000-0000-0000000d0001',
+      reason_code: 'approved_items', note: 'n', details: { approvedItems: [{ kind: 'fx_quantity', portfolio: 'IBKR TRD STK' }] } }));
+    const r = await run();
+    expect(r.proposedOutcome).toMatchObject({ code: 'would_stop', reasons: ['attempt_error'] });
+    expect(r.stop!.message).toMatch(/approval is not valid/);
   });
 });

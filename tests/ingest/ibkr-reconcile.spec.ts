@@ -5,7 +5,7 @@
 import { describe, it, expect } from 'vitest';
 import { reconcileIbkr, ibkrMovements, detectLatePostedItems, v2RowsByAccount, type IbkrReconInput } from '@/lib/ingest/adapters/ibkrReconcile';
 import { parseIbkrControlReport } from '@/lib/ingest/adapters/ibkrControlReport';
-import { IBKR_APPROVED_ITEMS, IBKR_APPROVED_CASH_ITEMS } from '@/lib/ingest/adapters/ibkrReconcilingItems';
+import { IBKR_APPROVED_ITEMS, IBKR_APPROVED_CASH_ITEMS, withAppApprovals } from '@/lib/ingest/adapters/ibkrReconcilingItems';
 import { dec, sum, str } from '@/lib/ingest/decimal';
 import { cash, fx, trade, xfer, caLeg, ISA_NO, TRD_NO } from './ibkrFixtures';
 import {
@@ -165,6 +165,26 @@ describe('Part 4: items detected from the broker\'s records (late-posted Forex P
     const r = run({ rows: adrFee, input: { approved }, figures: (f) => { f[PTRD].exactCash = { GBP: '70.0026125' }; } });
     expect(r.status).toBe('ok');
     expect(r.newItems).toEqual([]);
+  });
+  it('an item approved in the app is bound to the exact detection: id, date, amount and portfolio (Step 4)', () => {
+    const fig = (f: any) => { f[PTRD].exactCash = { GBP: '70.0026125' }; };
+    const item = { kind: 'late_fx_posting' as const, portfolio: 'IBKR TRD STK', detectedId: 'OTLY ADR Fee USD 0.05 PER SHARE - FEE 2026-03-27', date: '2026-03-27', amount: '0.0026125',
+      method: 'm', references: 'r', reconciliationDate: D, fingerprint: 'f'.repeat(64) };
+    const ok = run({ rows: adrFee, input: { approved: withAppApprovals(NO_ITEMS, [{ approvedAt: 't', item }]) }, figures: fig });
+    expect(ok.status).toBe('ok');
+    expect(ok.newItems).toEqual([]);
+    for (const wrong of [{ detectedId: 'OTHER FEE 2026-03-27' }, { amount: '0.0026126' }, { date: '2026-03-26' }, { portfolio: 'IBKR ISA STK' }]) {
+      const r = run({ rows: adrFee, input: { approved: withAppApprovals(NO_ITEMS, [{ approvedAt: 't', item: { ...item, ...wrong } }]) }, figures: fig });
+      expect(r.status).not.toBe('ok');
+      expect(codes(r)).toContain('new_item:new_reconciling_item');
+    }
+  });
+  it('an app-approved FX quantity value replaces the earlier one; any other value is still a change (Step 4)', () => {
+    const earlier = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000001', recordedFor: D, approved: 'test' }] };
+    const fx = (discrepancy: string) => ({ kind: 'fx_quantity' as const, portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy, previous: '0.000001', reconciliationDate: D, fingerprint: 'e'.repeat(64) });
+    expect(codes(run({ input: { approved: earlier } }))).toContain('new_item:fx_quantity_changed');
+    expect(run({ input: { approved: withAppApprovals(earlier, [{ approvedAt: 't', item: fx('0') }]) } }).status).toBe('ok');
+    expect(codes(run({ input: { approved: withAppApprovals(earlier, [{ approvedAt: 't', item: fx('0.0000001') }]) } }))).toContain('new_item:fx_quantity_changed');
   });
   it('a late-posted line that matches no cash transaction cannot be itemised: mismatch', () => {
     const r = run({ rows: (x) => { adrFee(x); x.trd.CashTxn!.pop(); }, figures: (f) => { f[PTRD].exactCash = { GBP: '70' }; } });

@@ -14,7 +14,7 @@ export type ApprovedCashItem = {
   id: string;
   /** Portfolio import name. */
   portfolio: string;
-  kind: 'adr_fee_valuation' | 'ibkr_side_gbp';
+  kind: 'adr_fee_valuation' | 'ibkr_side_gbp' | 'late_fx_posting';
   /** The broker record's date. */
   date: string;
   /** HoldingsHub minus broker, in base currency, exactly as approved. */
@@ -22,6 +22,12 @@ export type ApprovedCashItem = {
   method: string;
   references: string;
   approved: string;
+  /**
+   * Approved in the app (Step 4): the detected item's own id (its Forex P/L
+   * description and date). When set, only a detection with exactly this id,
+   * date and amount in this portfolio is covered.
+   */
+  detectedId?: string;
 };
 
 // Amounts are exact: Amount x Cash Transactions rate + Forex P/L proceeds. The
@@ -74,6 +80,64 @@ export const IBKR_APPROVED_ITEMS: IbkrApprovedItems = {
   cashItemsCompleteThrough: IBKR_CASH_ITEMS_COMPLETE_THROUGH,
   fxQuantity: IBKR_APPROVED_FX_QUANTITY_ITEMS,
 };
+
+/**
+ * A reconciling item approved in the app (Step 4), exactly as the detection
+ * reported it, stored in the owner's resume decision (automation_decisions
+ * details.approvedItems). Bound to the exact item: portfolio, date, amount
+ * and the detection's own id (cash items), or portfolio, currency and the
+ * exact new discrepancy (FX quantity).
+ */
+export type AppApprovedItem =
+  | { kind: 'late_fx_posting'; portfolio: string; detectedId: string; date: string; amount: string; method: string; references: string; reconciliationDate: string; fingerprint: string }
+  | { kind: 'fx_quantity'; portfolio: string; currency: string; discrepancy: string; previous: string | null; reconciliationDate: string; fingerprint: string };
+
+const DEC_RE = /^-?\d+(\.\d+)?$/;
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const FP_RE = /^[0-9a-f]{64}$/;
+const shortText = (v: unknown, max: number) => typeof v === 'string' && v.length > 0 && v.length <= max;
+
+/** A stored app approval, validated; null when it is not exactly one of the two shapes. */
+export function parseAppApprovedItem(o: unknown): AppApprovedItem | null {
+  if (!o || typeof o !== 'object') return null;
+  const r = o as Record<string, unknown>;
+  if (!shortText(r.portfolio, 100) || typeof r.reconciliationDate !== 'string' || !DATE_RE.test(r.reconciliationDate)) return null;
+  if (typeof r.fingerprint !== 'string' || !FP_RE.test(r.fingerprint)) return null;
+  if (r.kind === 'late_fx_posting') {
+    if (!shortText(r.detectedId, 300) || typeof r.date !== 'string' || !DATE_RE.test(r.date) || typeof r.amount !== 'string' || !DEC_RE.test(r.amount)) return null;
+    if (!shortText(r.method, 500) || !shortText(r.references, 2000)) return null;
+    return { kind: 'late_fx_posting', portfolio: r.portfolio as string, detectedId: r.detectedId as string, date: r.date, amount: r.amount,
+      method: r.method as string, references: r.references as string, reconciliationDate: r.reconciliationDate, fingerprint: r.fingerprint };
+  }
+  if (r.kind === 'fx_quantity') {
+    if (typeof r.currency !== 'string' || !/^[A-Z]{3}$/.test(r.currency) || typeof r.discrepancy !== 'string' || !DEC_RE.test(r.discrepancy)) return null;
+    if (!(r.previous === null || (typeof r.previous === 'string' && DEC_RE.test(r.previous)))) return null;
+    return { kind: 'fx_quantity', portfolio: r.portfolio as string, currency: r.currency, discrepancy: r.discrepancy, previous: r.previous as string | null,
+      reconciliationDate: r.reconciliationDate, fingerprint: r.fingerprint };
+  }
+  return null;
+}
+
+/**
+ * The approved items used by the reconciliation: the reviewed items above plus
+ * those approved in the app, in approval order. An app-approved FX quantity
+ * value replaces the earlier value for its portfolio and currency (a change is
+ * always a new approval). Pure.
+ */
+export function withAppApprovals(base: IbkrApprovedItems, approvals: readonly { approvedAt: string; item: AppApprovedItem }[]): IbkrApprovedItems {
+  const cash: ApprovedCashItem[] = [...base.cash];
+  const fx = new Map(base.fxQuantity.map((x) => [`${x.portfolio}|${x.currency}`, x]));
+  for (const { approvedAt, item } of approvals) {
+    if (item.kind === 'late_fx_posting') {
+      cash.push({ id: `app-${item.fingerprint.slice(0, 12)}`, portfolio: item.portfolio, kind: 'late_fx_posting', date: item.date, amount: item.amount,
+        method: item.method, references: item.references, approved: `${approvedAt} (in the app)`, detectedId: item.detectedId });
+    } else {
+      fx.set(`${item.portfolio}|${item.currency}`, { portfolio: item.portfolio, currency: item.currency, discrepancy: item.discrepancy,
+        recordedFor: item.reconciliationDate, approved: `${approvedAt} (in the app)` });
+    }
+  }
+  return { cash, cashItemsCompleteThrough: base.cashItemsCompleteThrough, fxQuantity: [...fx.values()] };
+}
 
 /**
  * The accepted starting point of automated reconciliation (§17 Step 2

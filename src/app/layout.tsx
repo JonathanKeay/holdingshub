@@ -5,6 +5,7 @@ import { Sidebar } from "@/components/Sidebar";
 import PortfolioLayoutApplier from './PortfolioLayoutApplier';
 import { Suspense } from 'react';
 import ThemeApplier from '@/components/ThemeApplier';
+import AutomationBanner from '@/components/AutomationBanner';
 import { getSupabaseServerClient } from '@/lib/supabase-server';
 
 const geistSans = Geist({
@@ -69,7 +70,10 @@ export default async function RootLayout({
         </Suspense>
         <div className="flex h-screen">
           <Sidebar />
-          <main className="flex-1 overflow-y-auto">{children}</main>
+          <main className="flex-1 overflow-y-auto">
+            <AutomationBanner />
+            {children}
+          </main>
         </div>
         {/* Must be mounted for order/hide to apply on the dashboard */}
         <Suspense fallback={null}>

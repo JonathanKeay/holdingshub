@@ -53,6 +53,10 @@
   --color-tgreen-hover: #1B5E20;
   --color-tgreen-badge-bg: #2E7D32;
 
+  /* Custom ambers (warnings: needs attention, not blocked) */
+  --color-tamber: #B45309;
+  --color-tamber-bg: #FFF4E0;
+
   /* Additional palette */
   --color-Tsoft-tint: var(--color-gray-back);          /* For table row backgrounds / soft panels */
   --color-Thoverlight-tint: color-mix(in oklab, var(--color-gray-back) 75%, #111a2e);    /* Hover */
@@ -84,6 +88,8 @@
   --color-brand-text: var(--color-accent);
   --color-tred-bg: color-mix(in oklab, #c62828 22%, var(--background));
   --color-tgreen-bg: color-mix(in oklab, #2E7D32 22%, var(--background));
+  --color-tamber: #F5A524;
+  --color-tamber-bg: color-mix(in oklab, #B45309 24%, var(--background));
 }
 
 @media (prefers-color-scheme: dark) {
@@ -101,6 +107,8 @@
     --color-brand-text: var(--color-accent);
     --color-tred-bg: color-mix(in oklab, #c62828 22%, var(--background));
     --color-tgreen-bg: color-mix(in oklab, #2E7D32 22%, var(--background));
+    --color-tamber: #F5A524;
+    --color-tamber-bg: color-mix(in oklab, #B45309 24%, var(--background));
   }
 }
 

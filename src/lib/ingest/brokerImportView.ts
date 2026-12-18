@@ -407,6 +407,8 @@ export function describeConfirmOutcome(reply: ConfirmReply, attempt = 1): Outcom
         lines: lines(msg, 'The portfolios of this import are blocked for further broker imports until the held import is resolved. It will not be committed again.'),
         resolved: true, retryLabel: null, previewAgain: false,
       };
+    case 'resolved':
+      return { tone: 'error', title: 'This import was held and has been resolved', lines: lines(msg, 'It will not be committed again. Preview the report again to import anything still missing.'), resolved: true, retryLabel: null, previewAgain: false };
     case 'in_progress':
     case 'started':
       return { tone: 'warning', title: 'This import is still being processed', lines: lines(msg, `Check again shortly. ${SAME_RUN}`), resolved: false, retryLabel: 'Check result', previewAgain: false };
@@ -431,4 +433,54 @@ export function describeConfirmOutcome(reply: ConfirmReply, attempt = 1): Outcom
     default:
       return { tone: 'warning', title: 'Unexpected reply', lines: lines(msg, `Check the result. ${SAME_RUN}`), resolved: false, retryLabel: 'Check result', previewAgain: false };
   }
+}
+
+// ---------------------------------------------------------------- compact presentation (Step 4 import-page redesign)
+
+/**
+ * The confirm button's label. Never "(0 new)": when confirming only records
+ * the report (and its coverage), it says so. The safeguards are the same
+ * whatever the label (confirmGate).
+ */
+export function confirmLabel(preview: IbkrPreview | null): string {
+  const c = preview?.plan?.counts;
+  const nw = c?.new ?? 0;
+  const ad = c?.adopt ?? 0;
+  if (nw > 0) return `Confirm & import (${nw} new)`;
+  if (ad > 0) return `Confirm & link ${ad} match${ad === 1 ? '' : 'es'}`;
+  return 'Confirm report';
+}
+
+/** Count chips to show: only non-zero outcomes, with a tone. */
+export function outcomeChips(preview: IbkrPreview, view: PlanView | null): { outcome: string; count: number; label: string; tone: 'ok' | 'neutral' | 'attention' | 'blocked' }[] {
+  if (!view) return [];
+  const labels: Record<Outcome, [string, 'ok' | 'neutral' | 'attention' | 'blocked']> = {
+    new: ['new', 'ok'], adopt: ['to link', 'neutral'], already_imported: ['already imported', 'neutral'], deferred: ['deferred', 'neutral'],
+    review: ['need review', 'blocked'], acknowledged: ['acknowledged', 'neutral'], rejected: ['rejected', 'blocked'],
+  };
+  const out: { outcome: string; count: number; label: string; tone: 'ok' | 'neutral' | 'attention' | 'blocked' }[] = (Object.keys(labels) as Outcome[])
+    .map((o) => ({ outcome: o as string, count: view.counts[o] ?? 0, label: labels[o][0], tone: labels[o][1] })).filter((x) => x.count > 0);
+  if (view.notAssessedRows.length > 0) out.push({ outcome: 'not_assessed', count: view.notAssessedRows.length, label: 'not assessed', tone: 'attention' });
+  return out;
+}
+
+export type StageStates = { validated: 'pass' | 'fail' | 'not_run'; projection: 'pass' | 'fail' | 'not_run' | null; reconciled: 'pass' | 'fail' | 'not_run'; imported: 'pass' | 'not_run' | null };
+
+/**
+ * The stages for a preview, never conflated. Validated: the report checks.
+ * Pre-import checks: only for an automatically retrieved report, the
+ * automation's projection of exactly that report (null, not shown, for an
+ * upload). Reconciled: a binding reconciliation, which a preview never has.
+ * Imported: after a completed confirm; "Not imported" only while new
+ * transactions await import (null, not shown, when there are none).
+ */
+export function stageStates(preview: IbkrPreview, imported: boolean): StageStates {
+  const p = preview.retrieved?.projection;
+  const awaiting = (preview.plan?.counts.new ?? 0) > 0;
+  return {
+    validated: preview.status === 'stopped' ? 'fail' : preview.controls ? 'pass' : 'not_run',
+    projection: preview.retrieved ? (p ? (p.passed ? 'pass' : 'fail') : 'not_run') : null,
+    reconciled: 'not_run',
+    imported: imported ? 'pass' : awaiting ? 'not_run' : null,
+  };
 }

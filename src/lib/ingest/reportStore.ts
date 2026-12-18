@@ -248,38 +248,137 @@ export async function writeLatestRetrieved(record: LatestRetrieved, opts: StoreO
   const valid = validLatest(record, record.kind);
   if (!valid) throw new ReportStoreError('invalid_request', 'Invalid latest-retrieved record.');
   await readStoredReport({ sha256: valid.sha256 }, opts); // must name an intact stored report
-  const root = await reportStoreRoot(opts);
-  const target = path.join(root, LATEST_FILES[valid.kind]);
+  await writeSmallRecord(await reportStoreRoot(opts), LATEST_FILES[valid.kind], valid, 'latest-retrieved record');
+}
+
+/** The latest retrieved report's record, or null when none has been recorded. Refuses an unsafe or malformed record. */
+export async function readLatestRetrieved(kind: LatestRetrievedKind, opts: StoreOptions = {}): Promise<LatestRetrieved | null> {
+  const parsed = await readSmallRecord(await reportStoreRoot(opts), LATEST_FILES[kind], MAX_POINTER_BYTES, 'latest-retrieved record');
+  if (parsed === null) return null;
+  const valid = validLatest(parsed, kind);
+  if (!valid) throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is not valid.');
+  return valid;
+}
+
+// ---------------------------------------------------------------- small records (pointer and automation status)
+
+/** Atomically replaces a small owner-only JSON record with a fixed name in the store folder. */
+async function writeSmallRecord(root: string, name: string, value: unknown, label: string): Promise<void> {
+  const target = path.join(root, name);
   const existing = await fs.lstat(target).catch(() => null);
-  if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new ReportStoreError('insecure_file', 'The latest-retrieved record is not a plain file.');
-  const tmp = path.join(root, `.tmp-latest-${randomUUID()}`);
+  if (existing && (!existing.isFile() || existing.isSymbolicLink())) throw new ReportStoreError('insecure_file', `The ${label} is not a plain file.`);
+  const tmp = path.join(root, `.tmp-record-${randomUUID()}`);
   try {
     const fh = await fs.open(tmp, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
-    try { await fh.writeFile(JSON.stringify(valid)); await fh.sync(); } finally { await fh.close(); }
-    await fs.rename(tmp, target); // atomic replacement of the pointer only
+    try { await fh.writeFile(JSON.stringify(value)); await fh.sync(); } finally { await fh.close(); }
+    await fs.rename(tmp, target); // atomic replacement of this record only
   } finally {
     await fs.unlink(tmp).catch(() => {});
   }
   await fsyncDir(root);
 }
 
-/** The latest retrieved report's record, or null when none has been recorded. Refuses an unsafe or malformed record. */
-export async function readLatestRetrieved(kind: LatestRetrievedKind, opts: StoreOptions = {}): Promise<LatestRetrieved | null> {
-  const root = await reportStoreRoot(opts);
-  const file = path.join(root, LATEST_FILES[kind]);
+/** Reads a small record: null when absent; refuses anything but a plain, owner-only file of valid JSON. */
+async function readSmallRecord(root: string, name: string, maxBytes: number, label: string): Promise<unknown | null> {
+  const file = path.join(root, name);
   const st = await fs.lstat(file).catch(() => null);
   if (!st) return null;
-  if (!st.isFile() || st.isSymbolicLink()) throw new ReportStoreError('insecure_file', 'The latest-retrieved record is not a plain file.');
-  if (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) throw new ReportStoreError('insecure_file', 'The latest-retrieved record is not owner-only.');
-  if (st.size > MAX_POINTER_BYTES) throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is too large.');
+  if (!st.isFile() || st.isSymbolicLink()) throw new ReportStoreError('insecure_file', `The ${label} is not a plain file.`);
+  if (st.uid !== process.getuid?.() || (st.mode & 0o077) !== 0) throw new ReportStoreError('insecure_file', `The ${label} is not owner-only.`);
+  if (st.size > maxBytes) throw new ReportStoreError('integrity_failure', `The ${label} is too large.`);
   const fh = await fs.open(file, fsc.O_RDONLY | fsc.O_NOFOLLOW).catch(() => {
-    throw new ReportStoreError('insecure_file', 'The latest-retrieved record could not be opened safely.');
+    throw new ReportStoreError('insecure_file', `The ${label} could not be opened safely.`);
   });
   let text: string;
   try { text = await fh.readFile('utf8'); } finally { await fh.close(); }
-  let parsed: unknown;
-  try { parsed = JSON.parse(text); } catch { throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is not valid.'); }
-  const valid = validLatest(parsed, kind);
-  if (!valid) throw new ReportStoreError('integrity_failure', 'The latest-retrieved record is not valid.');
+  try { return JSON.parse(text); } catch { throw new ReportStoreError('integrity_failure', `The ${label} is not valid.`); }
+}
+
+// ---------------------------------------------------------------- automation status (Step 4; §17 status management)
+//
+// The automated job's latest attempt, for the import page's automatic-import
+// card and the exception banner. Written by the job after each live attempt
+// (observe mode cannot write to the database). It names its OWNER and the
+// configured portfolios; it is served only to that owner. It never says that
+// anything was imported or reconciled bindingly: binding reconciliations are
+// read from the run records. The reports it names are read through
+// readStoredReport (SHA-256 re-checked) whenever they are used.
+
+const STATUS_FILES = { IBKR: 'automation-status-ibkr.json' } as const;
+const MAX_STATUS_BYTES = 8192;
+
+export type AutomationStatus = {
+  kind: 'ibkr-automation-status';
+  version: 1;
+  ownerUserId: string;
+  mode: 'observe' | 'auto';
+  scope: { portfolios: { id: string; importName: string }[] };
+  lastAttempt: {
+    attemptId: string;
+    finishedAtUtc: string;
+    /** The proposed or actual outcome code (e.g. would_record_nothing_new, would_stop). */
+    outcome: string;
+    reasons: string[];
+    reconciliationDate: string | null;
+    projectionPassed: boolean;
+    /** The day's final scheduled attempt (failures are reported only after it, or once the day has passed). */
+    finalOfDay: boolean;
+  };
+  /** The latest attempt whose projected reconciliation passed (carried forward). */
+  lastProjectionPassed: { reconciliationDate: string; atUtc: string; attemptId: string } | null;
+  /** The latest pair of reports retrieved together and stored (carried forward): the evidence the in-app checks use. */
+  reports: { v2Sha256: string; controlSha256: string; receivedAtUtc: string } | null;
+};
+
+const OUTCOME_RE = /^[a-z][a-z0-9_.]{0,63}$/;
+
+export function validAutomationStatus(o: unknown): AutomationStatus | null {
+  if (!o || typeof o !== 'object') return null;
+  const r = o as Record<string, any>;
+  if (r.kind !== 'ibkr-automation-status' || r.version !== 1) return null;
+  if (typeof r.ownerUserId !== 'string' || !USER_ID_RE.test(r.ownerUserId)) return null;
+  if (r.mode !== 'observe' && r.mode !== 'auto') return null;
+  const ps = r.scope?.portfolios;
+  if (!Array.isArray(ps) || ps.length === 0 || ps.length > 20) return null;
+  if (!ps.every((p: any) => p && typeof p.id === 'string' && USER_ID_RE.test(p.id) && typeof p.importName === 'string' && p.importName.length > 0 && p.importName.length <= 100)) return null;
+  const a = r.lastAttempt;
+  if (!a || typeof a.attemptId !== 'string' || a.attemptId.length > 64 || typeof a.finishedAtUtc !== 'string' || !ISO_INSTANT_RE.test(a.finishedAtUtc)) return null;
+  if (typeof a.outcome !== 'string' || !OUTCOME_RE.test(a.outcome)) return null;
+  if (!Array.isArray(a.reasons) || a.reasons.length > 20 || !a.reasons.every((x: unknown) => typeof x === 'string' && OUTCOME_RE.test(x))) return null;
+  if (!(a.reconciliationDate === null || (typeof a.reconciliationDate === 'string' && ISO_DATE_RE.test(a.reconciliationDate)))) return null;
+  if (typeof a.projectionPassed !== 'boolean' || typeof a.finalOfDay !== 'boolean') return null;
+  const lp = r.lastProjectionPassed;
+  if (!(lp === null || (lp && typeof lp.reconciliationDate === 'string' && ISO_DATE_RE.test(lp.reconciliationDate)
+    && typeof lp.atUtc === 'string' && ISO_INSTANT_RE.test(lp.atUtc) && typeof lp.attemptId === 'string' && lp.attemptId.length <= 64))) return null;
+  const rp = r.reports;
+  if (!(rp === null || (rp && typeof rp.v2Sha256 === 'string' && SHA256_RE.test(rp.v2Sha256) && typeof rp.controlSha256 === 'string'
+    && SHA256_RE.test(rp.controlSha256) && typeof rp.receivedAtUtc === 'string' && ISO_INSTANT_RE.test(rp.receivedAtUtc)))) return null;
+  return {
+    kind: 'ibkr-automation-status', version: 1, ownerUserId: r.ownerUserId, mode: r.mode,
+    scope: { portfolios: ps.map((p: any) => ({ id: p.id, importName: p.importName })) },
+    lastAttempt: { attemptId: a.attemptId, finishedAtUtc: a.finishedAtUtc, outcome: a.outcome, reasons: [...a.reasons],
+      reconciliationDate: a.reconciliationDate, projectionPassed: a.projectionPassed, finalOfDay: a.finalOfDay },
+    lastProjectionPassed: lp ? { reconciliationDate: lp.reconciliationDate, atUtc: lp.atUtc, attemptId: lp.attemptId } : null,
+    reports: rp ? { v2Sha256: rp.v2Sha256, controlSha256: rp.controlSha256, receivedAtUtc: rp.receivedAtUtc } : null,
+  };
+}
+
+/** Records the job's latest attempt. Any reports it names must be stored and intact. */
+export async function writeAutomationStatus(status: AutomationStatus, opts: StoreOptions = {}): Promise<void> {
+  const valid = validAutomationStatus(status);
+  if (!valid) throw new ReportStoreError('invalid_request', 'Invalid automation status record.');
+  if (valid.reports) {
+    await readStoredReport({ sha256: valid.reports.v2Sha256 }, opts);
+    await readStoredReport({ sha256: valid.reports.controlSha256 }, opts);
+  }
+  await writeSmallRecord(await reportStoreRoot(opts), STATUS_FILES.IBKR, valid, 'automation status record');
+}
+
+/** The job's latest attempt, or null when none has been recorded. Refuses an unsafe or malformed record. */
+export async function readAutomationStatus(opts: StoreOptions = {}): Promise<AutomationStatus | null> {
+  const parsed = await readSmallRecord(await reportStoreRoot(opts), STATUS_FILES.IBKR, MAX_STATUS_BYTES, 'automation status record');
+  if (parsed === null) return null;
+  const valid = validAutomationStatus(parsed);
+  if (!valid) throw new ReportStoreError('integrity_failure', 'The automation status record is not valid.');
   return valid;
 }

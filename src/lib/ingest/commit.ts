@@ -50,7 +50,10 @@ import { createHash } from 'node:crypto';
 
 // ---------------------------------------------------------------- types
 
-export const RUN_STATUSES = ['started', 'held', 'failed', 'committed', 'transfers_pending', 'complete', 'nothing_new'] as const;
+// 'resolved' (Step 4): a held run whose cause the owner had verified as corrected
+// and resolved (recorded decision). Final: it is never committed or resumed
+// again, never moves the import position, and no longer blocks imports.
+export const RUN_STATUSES = ['started', 'held', 'failed', 'committed', 'transfers_pending', 'complete', 'nothing_new', 'resolved'] as const;
 export type RunStatus = (typeof RUN_STATUSES)[number];
 export type CoverageSource = 'broker_request' | 'report_metadata' | 'file_name' | 'user_stated';
 export type Origin = 'manual' | 'automated';
@@ -619,7 +622,7 @@ async function continueExisting(sb: SupabaseClient, userId: string, run: RunReco
       }
       return fromRun(run);
     default:
-      return fromRun(run); // complete, nothing_new, failed, held: final
+      return fromRun(run); // complete, nothing_new, failed, held, resolved: final
   }
 }
 
@@ -693,6 +696,24 @@ async function ensureReadBack(sb: SupabaseClient, userId: string, run: RunRecord
 }
 
 async function readBackProblems(sb: SupabaseClient, run: RunRecord, expected: ExpectedRow[]): Promise<string[]> {
+  return (await readBackFindings(sb, run, expected)).map((f) => f.message);
+}
+
+export type ReadBackFinding = { sourceKey: string; kind: 'missing' | 'duplicate' | 'other_transaction' | 'values_differ'; message: string };
+
+/**
+ * Re-verifies a run's committed rows against the expectation recorded before
+ * its commit (the same comparison as the read-back), as they are NOW. Used to
+ * check that the cause of a held run has been corrected (Step 4). Read-only.
+ * `available: false` when no expectation was recorded.
+ */
+export async function verifyRunReadBack(sb: SupabaseClient, run: Pick<RunRecord, 'portfolio_ids' | 'reconciliation'>): Promise<{ available: boolean; expectedRows: number; findings: ReadBackFinding[] }> {
+  const expected: ExpectedRow[] | undefined = (run.reconciliation as Record<string, any> | null)?.expected?.rows;
+  if (!Array.isArray(expected)) return { available: false, expectedRows: 0, findings: [] };
+  return { available: true, expectedRows: expected.length, findings: await readBackFindings(sb, run, expected) };
+}
+
+async function readBackFindings(sb: SupabaseClient, run: Pick<RunRecord, 'portfolio_ids'>, expected: ExpectedRow[]): Promise<ReadBackFinding[]> {
   const pids = run.portfolio_ids ?? [];
   const keys = sortedUnique(expected.map((e) => e.source_key));
   const stored: any[] = [];
@@ -700,14 +721,15 @@ async function readBackProblems(sb: SupabaseClient, run: RunRecord, expected: Ex
     stored.push(...await selectAll<any>(() => sb.from('transactions').select(TX_COLUMNS)
       .in('portfolio_id', pids).in('source_key', part)));
   }
-  const problems: string[] = [];
+  const problems: ReadBackFinding[] = [];
+  const add = (sourceKey: string, kind: ReadBackFinding['kind'], message: string) => problems.push({ sourceKey, kind, message });
   for (const e of expected) {
     const hits = stored.filter((t) => t.portfolio_id === e.portfolio_id && t.source_key === e.source_key);
-    if (hits.length !== 1) { problems.push(`${e.source_key}: found ${hits.length} stored row(s), expected 1.`); continue; }
+    if (hits.length !== 1) { add(e.source_key, hits.length === 0 ? 'missing' : 'duplicate', `${e.source_key}: found ${hits.length} stored row(s), expected 1.`); continue; }
     const t = hits[0];
-    if (e.transaction_id !== null && t.id !== e.transaction_id) { problems.push(`${e.source_key}: stored on a different transaction than the one adopted.`); continue; }
+    if (e.transaction_id !== null && t.id !== e.transaction_id) { add(e.source_key, 'other_transaction', `${e.source_key}: stored on a different transaction than the one adopted.`); continue; }
     const digest = rowDigest(e.source_key, { ...t, date: toPlainDate(t.date) });
-    if (digest !== e.digest) problems.push(`${e.source_key}: stored values differ from the plan.`);
+    if (digest !== e.digest) add(e.source_key, 'values_differ', `${e.source_key}: stored values differ from the plan.`);
   }
   return problems;
 }
@@ -794,6 +816,27 @@ async function finishTransfers(sb: SupabaseClient, userId: string, run: RunRecor
     return fromRun(current, { code: e instanceof IngestError ? e.code : 'transfers_failed',
       message: String((e as Error).message ?? e), transferErrors });
   }
+}
+
+/**
+ * The state of a run's security TIN/TOT rows NOW (Step 4, held-run
+ * verification): which were deleted, and which still exist without a transfer
+ * record. Read-only.
+ */
+export async function verifyRunTransfers(sb: SupabaseClient, run: Pick<RunRecord, 'transfer_transaction_ids'>): Promise<{ total: number; deleted: string[]; unlinked: string[] }> {
+  const ids = sortedUnique(run.transfer_transaction_ids ?? []);
+  const stillExisting: string[] = [];
+  for (const part of inChunks(ids)) {
+    const { data, error } = await sb.from('transactions').select('id').in('id', part);
+    if (error) throw new IngestError('read_failed', error.message);
+    stillExisting.push(...(data ?? []).map((r: any) => r.id as string));
+  }
+  const existing = sortedUnique(stillExisting);
+  return {
+    total: ids.length,
+    deleted: filterAlreadyLinkedTransactionIds(ids, existing),
+    unlinked: filterAlreadyLinkedTransactionIds(existing, await linkedIds(sb, existing)),
+  };
 }
 
 async function linkedIds(sb: SupabaseClient, ids: string[]): Promise<string[]> {

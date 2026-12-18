@@ -28,14 +28,19 @@
 // rule and cannot be confirmed. Every record says so (OBSERVE_NOTICE).
 
 import type { SupabaseClient } from '@supabase/supabase-js';
+import { createHash } from 'node:crypto';
 import { readOnlyClient } from '@/lib/ingest/ibkrImport';
+import { readPauseState, readApprovedItems, type PauseState } from '@/lib/ingest/automationDecisions';
 import { projectedIbkrReconciliation, type IbkrReconOutcome } from '@/lib/ingest/ibkrReconciliation';
 import { dataFingerprint } from '@/lib/ingest/ledgerProjection';
 import { ibkrLocalTimeToInstant } from '@/lib/ingest/adapters/ibkrTime';
-import { IBKR_RECONCILIATION_START, type IbkrReconciliationStart, type IbkrApprovedItems } from '@/lib/ingest/adapters/ibkrReconcilingItems';
+import {
+  IBKR_RECONCILIATION_START, IBKR_APPROVED_ITEMS, withAppApprovals, parseAppApprovedItem,
+  type IbkrReconciliationStart, type IbkrApprovedItems, type AppApprovedItem,
+} from '@/lib/ingest/adapters/ibkrReconcilingItems';
 import type { IbkrReconciliation } from '@/lib/ingest/adapters/ibkrReconcile';
 import { effectiveImportName } from '@/lib/portfolioNameMatch';
-import { dec, sub, str } from '@/lib/ingest/decimal';
+import { dec, sub, str, isZero } from '@/lib/ingest/decimal';
 
 export const OBSERVE_NOTICE =
   'OBSERVE MODE: nothing was imported and no database change was made. The reconciliation is a PROJECTION ' +
@@ -92,7 +97,7 @@ export type ResidualRecord = {
 };
 
 export type ObserveRecord = {
-  kind: 'ibkr_observe_run'; version: 1;
+  kind: 'ibkr_observe_run'; version: 2;
   mode: 'observe';
   /** Always false: an observe run is never a binding reconciliation. */
   binding: false;
@@ -112,6 +117,15 @@ export type ObserveRecord = {
   fxQuantity: { portfolio: string; currency: string; discrepancy: string; effect: string; approved: boolean; previous: string | null; changed: boolean }[];
   dataFingerprint: { before: string | null; after: string | null; unchanged: boolean | null; transactions: number | null; transfers: number | null };
   stop: { code: string; message: string } | null;
+  /** Step 4: the recorded pause state when the attempt ran (read only). */
+  pause: { paused: boolean; pauseId: string | null; reasonCode: string | null; headId: string | null } | null;
+  /** Step 4: reconciling items approved in the app that this attempt used (count), and any approvals under evaluation (never recorded here). */
+  appApprovals: { stored: number; evaluated: number };
+  /**
+   * Step 4: the detected items that need approval, each exactly as found and
+   * with its fingerprint: an approval must name exactly these.
+   */
+  newItems: AppApprovedItem[];
   /** The complete reconciliation (projected), as produced by the unchanged library. */
   reconciliation: IbkrReconciliation | null;
 };
@@ -192,13 +206,16 @@ const ALLOWED_OUTCOMES = new Set(['already_imported', 'new', 'deferred']);
 export function evaluateGates(o: {
   scopeOk: boolean; scopeDetail: string; heldRuns: number | null; recon: IbkrReconOutcome | null; fingerprintUnchanged: boolean | null;
   error?: string | null;
+  /** Step 4: true when automation is paused; null when not read (yet). */
+  paused?: boolean | null;
 }): Gate[] {
   const g: Gate[] = [];
   const add = (name: string, result: GateResult, detail: string) => g.push({ name, result, detail });
   add('scope', o.scopeOk ? 'pass' : 'fail', o.scopeDetail);
   if (o.heldRuns === null) add('no_held_run', 'not_evaluated', 'not reached');
   else add('no_held_run', o.heldRuns === 0 ? 'pass' : 'fail', o.heldRuns === 0 ? 'no held import run for these portfolios' : `${o.heldRuns} held import run(s) for these portfolios`);
-  add('automation_not_paused', 'not_evaluated', 'no pause state exists before Step 4; observe mode never commits');
+  if (o.paused === undefined || o.paused === null) add('automation_not_paused', 'not_evaluated', 'pause state not read');
+  else add('automation_not_paused', o.paused ? 'fail' : 'pass', o.paused ? 'automation is paused: nothing would be imported until the owner resumes it' : 'automation is not paused');
   const r = o.recon;
   if (!r) {
     add('reports_prepared', o.error ? 'fail' : 'not_evaluated', o.error ?? 'not reached');
@@ -263,6 +280,43 @@ export function proposeOutcome(gates: Gate[], recon: IbkrReconOutcome | null): P
   return { code: 'would_record_nothing_new', newRows: 0, summary: 'Auto mode would record "nothing new" with a binding reconciliation; no row to import.' };
 }
 
+// ---------------------------------------------------------------- items needing approval (Step 4)
+
+const canonical = (v: unknown): string => Array.isArray(v) ? `[${v.map(canonical).join(',')}]`
+  : v && typeof v === 'object' ? `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${canonical((v as Record<string, unknown>)[k])}`).join(',')}}`
+  : JSON.stringify(v);
+
+/** The fingerprint of an item's identity (everything except the fingerprint itself). */
+export function itemFingerprint(item: Omit<AppApprovedItem, 'fingerprint'> & { fingerprint?: string }): string {
+  const { fingerprint: _omit, ...identity } = item as Record<string, unknown>;
+  void _omit;
+  return createHash('sha256').update(canonical(identity)).digest('hex');
+}
+
+/**
+ * The items the reconciliation found that need approval, exactly as found:
+ * new late-posted Forex P/L items (Part 4) and FX Balances quantity
+ * discrepancies that are new or changed (Part 3). Account numbers never appear.
+ */
+export function itemsNeedingApproval(r: IbkrReconciliation | null): AppApprovedItem[] {
+  if (!r || !r.date) return [];
+  const out: AppApprovedItem[] = [];
+  for (const a of r.accounts) {
+    for (const it of a.part2?.items ?? []) {
+      if (it.kind !== 'late_fx_posting' || it.approved) continue;
+      const base = { kind: 'late_fx_posting' as const, portfolio: a.portfolio, detectedId: it.id, date: it.date, amount: it.amount, method: it.method, references: it.references, reconciliationDate: r.date };
+      out.push({ ...base, fingerprint: itemFingerprint(base) });
+    }
+    for (const q of a.fxQuantity) {
+      const needs = (!q.approved && !isZero(dec(q.discrepancy))) || (q.approved && q.changed);
+      if (!needs) continue;
+      const base = { kind: 'fx_quantity' as const, portfolio: a.portfolio, currency: q.currency, discrepancy: q.discrepancy, previous: q.previous, reconciliationDate: r.date };
+      out.push({ ...base, fingerprint: itemFingerprint(base) });
+    }
+  }
+  return out;
+}
+
 // ---------------------------------------------------------------- scope
 
 async function checkScope(ro: SupabaseClient, scope: ObserveScope): Promise<{ ok: boolean; detail: string }> {
@@ -297,15 +351,21 @@ export async function observeIbkr(args: {
   now: Date;
   attemptId: string;
   start?: IbkrReconciliationStart;
+  /** The reviewed approved items (default: IBKR_APPROVED_ITEMS). App approvals are added to them. */
   approved?: IbkrApprovedItems;
   previous?: PreviousObserve | null;
+  /** Step 4: the pause state and app approvals; read from the database (read-only) when not given. */
+  pauseState?: PauseState;
+  appApprovals?: { approvedAt: string; item: AppApprovedItem }[];
+  /** Step 4: approvals under evaluation (an approval check before it is recorded). Never recorded by this module. */
+  evaluateApprovals?: AppApprovedItem[];
 }): Promise<ObserveRecord> {
   const start = args.start ?? IBKR_RECONCILIATION_START;
   const ro = readOnlyClient(args.supabase);
   const ids = args.scope.portfolios.map((p) => p.id);
   const nameOf = new Map(args.scope.portfolios.map((p) => [p.id, p.importName]));
   const record: ObserveRecord = {
-    kind: 'ibkr_observe_run', version: 1, mode: 'observe', binding: false, imported: 0, importRunId: null,
+    kind: 'ibkr_observe_run', version: 2, mode: 'observe', binding: false, imported: 0, importRunId: null,
     databaseAccess: 'read-only client: every write and database function call refused',
     notice: OBSERVE_NOTICE,
     attemptId: args.attemptId, startedAtUtc: args.now.toISOString(), finishedAtUtc: '',
@@ -316,18 +376,30 @@ export async function observeIbkr(args: {
     proposedOutcome: { code: 'would_stop', reasons: ['not_evaluated'], summary: '' },
     gates: [], plan: null, residuals: [], fxQuantity: [],
     dataFingerprint: { before: null, after: null, unchanged: null, transactions: null, transfers: null },
-    stop: null, reconciliation: null,
+    stop: null, reconciliation: null, pause: null, appApprovals: { stored: 0, evaluated: args.evaluateApprovals?.length ?? 0 }, newItems: [],
   };
 
   let scopeOk = false; let scopeDetail = 'not evaluated';
   let heldRuns: number | null = null;
   let recon: IbkrReconOutcome | null = null;
   let unchanged: boolean | null = null;
+  let paused: boolean | null = null;
   let error: string | null = null;
   try {
     const s = await checkScope(ro, args.scope);
     scopeOk = s.ok; scopeDetail = s.detail;
     if (scopeOk) {
+      const pause = args.pauseState ?? await readPauseState(ro, args.scope.ownerUserId, 'IBKR');
+      paused = pause.paused !== null;
+      record.pause = { paused, pauseId: pause.paused?.id ?? null, reasonCode: pause.paused?.reason_code ?? null, headId: pause.head?.id ?? null };
+      const stored = args.appApprovals ?? (await readApprovedItems(ro, args.scope.ownerUserId, 'IBKR')).map((x) => {
+        const item = parseAppApprovedItem(x.item);
+        if (!item) throw new Error('a stored reconciling-item approval is not valid');
+        return { approvedAt: x.approvedAt, item };
+      });
+      record.appApprovals.stored = stored.length;
+      const approved = withAppApprovals(args.approved ?? IBKR_APPROVED_ITEMS,
+        [...stored, ...(args.evaluateApprovals ?? []).map((item) => ({ approvedAt: 'under evaluation', item }))]);
       const missingStart = args.scope.portfolios.filter((p) => !start.balances[p.importName]);
       if (missingStart.length > 0) throw new Error(`the starting point has no balances for ${missingStart.map((p) => p.importName).join(', ')}`);
       const held = await ro.from('import_runs').select('id').eq('user_id', args.scope.ownerUserId).eq('status', 'held').overlaps('portfolio_ids', ids);
@@ -338,7 +410,7 @@ export async function observeIbkr(args: {
       const anchor = { date: start.date, source: start.source, balances: Object.fromEntries(args.scope.portfolios.map((p) => [p.id, start.balances[p.importName]])) };
       recon = await projectedIbkrReconciliation({
         supabase: args.supabase, userId: args.scope.ownerUserId, now: args.now,
-        v2Bytes: args.v2.bytes, controlBytes: args.control.bytes, anchor, approved: args.approved,
+        v2Bytes: args.v2.bytes, controlBytes: args.control.bytes, anchor, approved,
       });
       const after = await dataFingerprint(ro, ids);
       unchanged = after.sha256 === before.sha256;
@@ -354,7 +426,7 @@ export async function observeIbkr(args: {
   }
 
   record.scope = { ...record.scope, ok: scopeOk, detail: scopeDetail };
-  record.gates = evaluateGates({ scopeOk, scopeDetail, heldRuns, recon, fingerprintUnchanged: unchanged, error });
+  record.gates = evaluateGates({ scopeOk, scopeDetail, heldRuns, recon, fingerprintUnchanged: unchanged, error, paused });
   // Any error in the attempt is a stop, whatever was reached before it.
   record.proposedOutcome = error
     ? { code: 'would_stop', reasons: ['attempt_error'], summary: `Auto mode would STOP (a failed run): ${error}. Nothing would be imported.` }
@@ -363,6 +435,7 @@ export async function observeIbkr(args: {
   record.stop = recon?.stop ?? (error ? { code: 'attempt_error', message: error } : null);
   record.reconciliation = recon?.reconciliation ?? null;
   record.reconciliationDate = recon?.reconciliation?.date ?? null;
+  record.newItems = itemsNeedingApproval(recon?.reconciliation ?? null);
 
   for (const a of recon?.reconciliation?.accounts ?? []) {
     for (const q of a.fxQuantity) {

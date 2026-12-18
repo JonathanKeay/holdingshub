@@ -33,7 +33,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { createClient } from '@supabase/supabase-js';
 import { getSupabaseServerClient } from '@/lib/supabase-server';
 import { safe } from '@/lib/importTransactions';
-import { storeReport, ReportStoreError, readLatestRetrieved, readStoredReport } from '@/lib/ingest/reportStore';
+import { storeReport, ReportStoreError, readLatestRetrieved, readStoredReport, readAutomationStatus } from '@/lib/ingest/reportStore';
 import {
   previewIbkrImport, confirmIbkrImport, acknowledgeIbkrReviewItems, createIbkrAssets,
 } from '@/lib/ingest/ibkrImport';
@@ -126,7 +126,18 @@ export async function POST(req: NextRequest) {
       }
       const out = await previewIbkrImport({ ...common,
         report: { bytes, sha256: latest.sha256, filename: `IBKR automated retrieval ${latest.receivedAtUtc}` } });
-      return json({ ...out, retrieved: { receivedAtUtc: latest.receivedAtUtc, retrieval: latest.retrieval, generated: latest.generated, period: latest.period } });
+      // Step 4: the automation's projection for exactly this report (same SHA-256), if its latest attempt used it. Owner-only, like the report.
+      let projection: { passed: boolean; reconciliationDate: string | null; atUtc: string } | null = null;
+      try {
+        const st = await readAutomationStatus();
+        if (st && st.ownerUserId === userId && st.reports?.v2Sha256 === latest.sha256) {
+          projection = { passed: st.lastAttempt.projectionPassed, reconciliationDate: st.lastAttempt.reconciliationDate, atUtc: st.lastAttempt.finishedAtUtc };
+        }
+      } catch (e) {
+        if (!(e instanceof ReportStoreError)) throw e;
+        console.error(`Automation status record refused (${e.code}): ${e.message}`);
+      }
+      return json({ ...out, retrieved: { receivedAtUtc: latest.receivedAtUtc, retrieval: latest.retrieval, generated: latest.generated, period: latest.period, projection } });
     }
     if (stage === 'create_assets') {
       const out = await createIbkrAssets({ ...common, reportSha256: str(body.sha256),

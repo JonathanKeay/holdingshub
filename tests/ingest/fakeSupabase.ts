@@ -17,7 +17,7 @@ export type Err = { code: string; message: string };
 export class FakeDb {
   t: Record<string, Row[]> = {
     portfolios: [], transactions: [], transfers: [], import_runs: [], import_acknowledgements: [],
-    assets: [], asset_aliases: [], fx_rates: [],
+    assets: [], asset_aliases: [], fx_rates: [], automation_decisions: [],
   };
   nowMs = Date.parse('2026-04-02T12:00:00Z');
   /** Return an error for a (table, op) to simulate a failure. */
@@ -36,6 +36,11 @@ export class FakeDb {
     return {
       from: (table: string) => new FakeQuery(this, table),
       rpc: (name: string, args: any) => {
+        if (name === 'resolve_held_run') {
+          this.rpcCalls.push(args);
+          this.writes.push({ table: 'rpc', op: name });
+          return Promise.resolve(this.resolveHeldRun(args));
+        }
         if (name !== 'ingest_commit') throw new Error(`unexpected rpc ${name}`);
         this.rpcCalls.push(args);
         this.writes.push({ table: 'rpc', op: name });
@@ -68,6 +73,35 @@ export class FakeDb {
     run.status = inserted.length === 0 && a.p_adoptions.length === 0 ? 'nothing_new' : 'committed';
     run.counts = { ...run.counts, inserted: inserted.length, adopted: a.p_adoptions.length };
     return { data: inserted, error: null };
+  }
+  /** Step 4: the database function (migration 20261221090000), simulated. */
+  resolveHeldRun(a: any): { data: any; error: Err | null } {
+    const err = this.fail('rpc', 'resolve_held_run', a);
+    if (err) return { data: null, error: err };
+    if (!a.p_note || !String(a.p_note).trim()) return { data: null, error: { code: '23514', message: 'a note is required' } };
+    const run = this.t.import_runs.find((r) => r.id === a.p_run_id && r.user_id === a.p_user_id);
+    if (!run) return { data: null, error: { code: 'P0002', message: 'no such run' } };
+    if (run.status !== 'held') return { data: null, error: { code: '23514', message: 'not held' } };
+    Object.assign(run, { status: 'resolved', resolved_at: new Date(this.nowMs).toISOString(), resolution_note: String(a.p_note).trim() });
+    const id = this.id();
+    this.t.automation_decisions.push({ id, user_id: a.p_user_id, broker: run.broker, kind: 'resolve_held_run', actor: 'owner', follows: null, run_id: run.id,
+      reason_code: /^[a-z][a-z0-9_]{0,63}$/.test(run.error_code ?? '') ? run.error_code : 'held', note: String(a.p_note).trim(), details: a.p_details ?? {},
+      created_at: new Date(this.nowMs).toISOString() });
+    return { data: id, error: null };
+  }
+  /** Step 4: the chain rules of automation_decisions (unique successor and first link; alternation), simulated. */
+  decisionRule(it: Row): Err | null {
+    const rows = this.t.automation_decisions;
+    if (it.kind === 'resolve_held_run') return null;
+    if (it.follows == null) {
+      if (it.kind !== 'pause') return { code: '23514', message: 'first decision must be a pause' };
+      if (rows.some((r) => r.follows == null && r.kind !== 'resolve_held_run' && r.user_id === it.user_id && r.broker === it.broker)) return { code: '23505', message: 'one root' };
+      return null;
+    }
+    if (rows.some((r) => r.follows === it.follows)) return { code: '23505', message: 'one successor' };
+    const prev = rows.find((r) => r.id === it.follows);
+    if (!prev || prev.user_id !== it.user_id || prev.broker !== it.broker || prev.kind === it.kind || prev.kind === 'resolve_held_run') return { code: '23514', message: 'chain' };
+    return null;
   }
   /** Deep copy of every table, for before/after comparisons. */
   snapshot(): string { return JSON.stringify(this.t); }
@@ -103,6 +137,7 @@ class FakeQuery {
   overlaps(c: string, vs: any[]) { this.filters.push((r) => (r[c] ?? []).some((x: any) => vs.includes(x))); return this.sh('overlaps', c, vs); }
   order(...a: unknown[]) { return this.sh('order', ...a); }
   range(a: number, b: number) { this.rng = [a, b]; return this.sh('range', a, b); }
+  limit(n: number) { this.rng = [0, n - 1]; return this.sh('limit', n); }
   maybeSingle() { this.mode = 'maybe'; return this.sh('maybeSingle'); }
   single() { this.mode = 'one'; return this.sh('single'); }
   then(res: (v: any) => any, rej?: (e: any) => any) { return this.exec().then(res, rej); }
@@ -127,13 +162,21 @@ class FakeQuery {
           finished_at: null, reconciliation: null, created_at: new Date(this.db.nowMs).toISOString(), ...it });
         return { data: this.returning ? items : null, error: null };
       }
+      if (this.table === 'automation_decisions') {
+        for (const it of items) {
+          const e = this.db.decisionRule(it);
+          if (e) return { data: null, error: e };
+        }
+      }
       const added: Row[] = [];
       for (const it of items) {
         if (this.op === 'upsert' && this.options?.onConflict) {
           const cols = String(this.options.onConflict).split(',');
           if (rows.some((r) => cols.every((c) => r[c] === it[c]))) continue; // ignoreDuplicates
         }
-        const row = { id: this.db.id(), ...it };
+        const row = this.table === 'automation_decisions'
+          ? { id: this.db.id(), run_id: null, created_at: new Date(this.db.nowMs + (this.db.seq)).toISOString(), ...it }
+          : { id: this.db.id(), ...it };
         rows.push(row);
         added.push(row);
       }

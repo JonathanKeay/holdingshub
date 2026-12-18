@@ -12,6 +12,7 @@ const h = vi.hoisted(() => ({
   latestError: null as any,
   verifiedUser: undefined as any,
   verifyCalls: 0,
+  status: null as any,
 }));
 vi.mock('@/lib/supabase-server', () => ({
   getSupabaseServerClient: async () => ({ auth: {
@@ -26,6 +27,7 @@ vi.mock('@/lib/ingest/reportStore', async (importOriginal) => {
   const actual: any = await importOriginal();
   return { ...actual, storeReport: async (b: Uint8Array) => { h.stored.push(b); return { sha256: 'b'.repeat(64), path: '/x', bytes: b.length, alreadyStored: false }; },
     readLatestRetrieved: async () => { h.calls.push({ fn: 'readLatest', args: null }); if (h.latestError) throw h.latestError; return h.latest; },
+    readAutomationStatus: async () => h.status,
     readStoredReport: async (ref: { sha256: string }) => { h.calls.push({ fn: 'readStored', args: ref }); return Buffer.from('retrieved report bytes'); } };
 });
 vi.mock('@/lib/ingest/ibkrImport', () => ({
@@ -45,7 +47,7 @@ const req = (qs: string, body: FormData | object) => new Request(`http://localho
   headers: body instanceof FormData ? undefined : { 'content-type': 'application/json' },
 }) as any;
 
-beforeEach(() => { h.calls = []; h.stored = []; h.latest = null; h.latestError = null; h.verifiedUser = undefined; h.verifyCalls = 0; h.session = { user: { id: '00000000-0000-0000-0000-0000000000a1' } }; });
+beforeEach(() => { h.calls = []; h.stored = []; h.latest = null; h.latestError = null; h.verifiedUser = undefined; h.verifyCalls = 0; h.status = null; h.session = { user: { id: '00000000-0000-0000-0000-0000000000a1' } }; });
 
 describe('/api/import-broker', () => {
   it('requires a session', async () => {
@@ -111,6 +113,20 @@ describe('/api/import-broker preview_latest (Preview latest retrieved report, St
   /** The exact reply text: unauthorised users must not be able to tell any case apart. */
   const reply = async (r: Response) => ({ status: r.status, text: await r.text() });
 
+  it('Step 4: the automation\'s projection is included only for exactly this report and only for its owner', async () => {
+    h.latest = LATEST;
+    const st = (over: any) => ({ ownerUserId: OWNER, reports: { v2Sha256: LATEST.sha256, controlSha256: 'e'.repeat(64), receivedAtUtc: LATEST.receivedAtUtc },
+      lastAttempt: { projectionPassed: true, reconciliationDate: '2026-12-17', finishedAtUtc: '2026-12-18T15:33:00Z' }, ...over });
+    h.status = st({});
+    let body = await (await POST(req('broker=IBKR&stage=preview_latest', {}))).json();
+    expect(body.retrieved.projection).toEqual({ passed: true, reconciliationDate: '2026-12-17', atUtc: '2026-12-18T15:33:00Z' });
+    h.status = st({ reports: { v2Sha256: 'f'.repeat(64), controlSha256: 'e'.repeat(64), receivedAtUtc: LATEST.receivedAtUtc } });
+    body = await (await POST(req('broker=IBKR&stage=preview_latest', {}))).json();
+    expect(body.retrieved.projection).toBeNull();
+    h.status = st({ ownerUserId: OTHER });
+    body = await (await POST(req('broker=IBKR&stage=preview_latest', {}))).json();
+    expect(body.retrieved.projection).toBeNull();
+  });
   it('unauthenticated: 401 before the record is even read', async () => {
     h.session = null;
     h.latest = LATEST;
