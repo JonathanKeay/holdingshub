@@ -1,0 +1,76 @@
+// Approved IBKR reconciling items (broker ingestion; docs/BROKER-INGESTION-DESIGN.md
+// §16 batch 2e "Approved TRD reconciling items", §17 "Approved standing IBKR-side
+// item: FX Balances quantity").
+//
+// IBKR-specific. These are the ONLY differences the automated reconciliation
+// accepts without pausing. Each is a specific, evidenced, user-approved item;
+// none is a tolerance and none permits a similar difference elsewhere. Adding,
+// changing or removing an item needs the user's explicit approval and a design
+// record. Items are keyed by the portfolio's import name (never an account
+// number).
+
+/** A standing Part 2 item: HoldingsHub GBP cash minus (broker GBP cash + GBP cost basis), from one broker record. */
+export type ApprovedCashItem = {
+  id: string;
+  /** Portfolio import name. */
+  portfolio: string;
+  kind: 'adr_fee_valuation' | 'ibkr_side_gbp';
+  /** The broker record's date. */
+  date: string;
+  /** HoldingsHub minus broker, in base currency, exactly as approved. */
+  amount: string;
+  method: string;
+  references: string;
+  approved: string;
+};
+
+// Amounts are exact: Amount x Cash Transactions rate + Forex P/L proceeds. The
+// exact values of the 2025-02-19 (+0.0082796) and 2026-06-09 (+0.0026125) items
+// were approved on 2026-12-18 (design table updated); the exact total,
+// -0.2812609, is the total approved on 2026-12-17 (-0.281261) to 6 decimals.
+const ADR_METHOD = '|USD fee| x (Forex P/L posting-date rate - Cash Transactions rate) = Amount x CashTxn rate + Forex P/L proceeds (exact)';
+const ADR_REF = 'IBKR TRD STK, Cash Transactions "Other Fees" (OTLY ADR fee) and the Forex P/L line for the same fee';
+
+export const IBKR_APPROVED_CASH_ITEMS: readonly ApprovedCashItem[] = [
+  { id: 'trd-adr-fee-2022-06-09', portfolio: 'IBKR TRD STK', kind: 'adr_fee_valuation', date: '2022-06-09', amount: '-0.365090', method: ADR_METHOD, references: `${ADR_REF}; posted 2022-06-14 at 0.800350 vs 0.83354; report 2a61c1f3ab4f`, approved: '2026-12-17' },
+  { id: 'trd-adr-fee-2023-06-09', portfolio: 'IBKR TRD STK', kind: 'adr_fee_valuation', date: '2023-06-09', amount: '0.064450', method: ADR_METHOD, references: `${ADR_REF}; posted 2023-06-15 at 0.795070 vs 0.78218; report 3aae8cf99da1`, approved: '2026-12-17' },
+  { id: 'trd-adr-fee-2024-06-11', portfolio: 'IBKR TRD STK', kind: 'adr_fee_valuation', date: '2024-06-11', amount: '0.003500', method: ADR_METHOD, references: `${ADR_REF}; posted 2024-06-13 at 0.784930 vs 0.78353; report 36173d61f3bf`, approved: '2026-12-17' },
+  { id: 'trd-adr-fee-2025-02-19', portfolio: 'IBKR TRD STK', kind: 'adr_fee_valuation', date: '2025-02-19', amount: '0.0082796', method: ADR_METHOD, references: `${ADR_REF} (net of -1.58, +1.58, -1.58); posted 2025-02-20 at 0.794520 vs 0.78928; report b263e0aaa311`, approved: '2026-12-17; exact value 2026-12-18' },
+  { id: 'trd-adr-fee-2025-06-10', portfolio: 'IBKR TRD STK', kind: 'adr_fee_valuation', date: '2025-06-10', amount: '0.004987', method: ADR_METHOD, references: `${ADR_REF}; posted 2025-06-13 at 0.740790 vs 0.73680; report b263e0aaa311`, approved: '2026-12-17' },
+  { id: 'trd-adr-fee-2026-06-09', portfolio: 'IBKR TRD STK', kind: 'adr_fee_valuation', date: '2026-06-09', amount: '0.0026125', method: ADR_METHOD, references: `${ADR_REF}; posted 2026-06-11 at 0.747440 vs 0.74535; report 3fbff4c1ae8f`, approved: '2026-12-17; exact value 2026-12-18' },
+  { id: 'trd-ibkr-side-gbp-2026-09-25', portfolio: 'IBKR TRD STK', kind: 'ibkr_side_gbp', date: '2026-09-25', amount: '0.004000', method: 'statement GBP cash minus the GBP movements in the archived reports (IBKR side, not located)', references: 'IBKR TRD STK Activity Statement 2026-09-25 (GBP 5.827465) vs archived reports 2021-2026 (GBP 5.831465)', approved: '2026-12-17' },
+];
+
+/**
+ * Late-posted Forex P/L lines (the ADR-fee mechanism) are scanned for NEW
+ * items only after this date: the approved items above are complete through
+ * the 25 September 2026 baseline (and no new item arose at the 16 and 17
+ * December 2026 reconciliations).
+ */
+export const IBKR_CASH_ITEMS_COMPLETE_THROUGH = '2026-09-25';
+
+/** The approved standing FX Balances quantity item (Part 3), and its last recorded discrepancy. */
+export type ApprovedFxQuantityItem = {
+  portfolio: string;
+  currency: string;
+  /** FX Balances quantity minus Cash Report balance, as last recorded and approved. */
+  discrepancy: string;
+  recordedFor: string;
+  approved: string;
+};
+
+export const IBKR_APPROVED_FX_QUANTITY_ITEMS: readonly ApprovedFxQuantityItem[] = [
+  { portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000006021', recordedFor: '2026-12-17', approved: '2026-12-18' },
+];
+
+export type IbkrApprovedItems = {
+  cash: readonly ApprovedCashItem[];
+  cashItemsCompleteThrough: string;
+  fxQuantity: readonly ApprovedFxQuantityItem[];
+};
+
+export const IBKR_APPROVED_ITEMS: IbkrApprovedItems = {
+  cash: IBKR_APPROVED_CASH_ITEMS,
+  cashItemsCompleteThrough: IBKR_CASH_ITEMS_COMPLETE_THROUGH,
+  fxQuantity: IBKR_APPROVED_FX_QUANTITY_ITEMS,
+};

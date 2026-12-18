@@ -606,3 +606,26 @@ export async function dryRunIbkrImport(args: Common & { bytes: Uint8Array; sha25
   }
   return out;
 }
+
+/** The server-side result of planning a report read-only (automated reconciliation; never sent to a page: it holds full account numbers). */
+export type IbkrReadOnlyPlan =
+  | { status: 'stopped'; stop: Stop }
+  | { status: 'needs_assets'; newTickers: string[] }
+  | { status: 'planned'; portfolios: { id: string; importName: string; account: string }[]; period: ReportPeriod;
+      coverageRecord: CoverageRecord; controls: IbkrControls; rows: ReportRow[]; plan: IngestPlan };
+
+/**
+ * The same preparation and plan as a real preview, through a read-only client
+ * (every write and database function call refused), with the portfolios' real
+ * baselines (no stand-in), no storage and no run. Used by the automated
+ * reconciliation (§17) to project the planned rows; it commits nothing.
+ */
+export async function planIbkrReportReadOnly(args: Common & { bytes: Uint8Array }): Promise<IbkrReadOnlyPlan> {
+  const p = await prepare(readOnlyClient(args.supabase), args.userId, args.bytes, { now: args.now, confirmations: args.confirmations });
+  if (p.status === 'stopped') return { status: 'stopped', stop: p.stop };
+  if (p.status === 'needs_assets') return { status: 'needs_assets', newTickers: p.newTickers };
+  return {
+    status: 'planned', portfolios: p.portfolios.map((x) => ({ id: x.id, importName: x.importName, account: x.account })),
+    period: p.period, coverageRecord: p.coverageRecord, controls: p.controls, rows: p.rows, plan: p.plan,
+  };
+}
