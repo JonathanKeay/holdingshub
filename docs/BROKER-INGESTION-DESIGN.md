@@ -2,7 +2,7 @@
 
 | | |
 |---|---|
-| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only; batch 2e: baselines established, and historical adoption (428 keys) accepted and complete on DEV 2026-12-17 (§16). The native IBKR import now requires the account-numbered **HoldingsHub Export v2** report: ACCEPTED AND COMPLETE on DEV 2026-12-17 (Steps A–D, S3/S4 tests, browser acceptance; §16). |
+| **Status** | Design approved 2026-12-16, subject to the decisions and safeguards recorded below. Phase 1 step 1 (shared foundation) complete 2026-12-16, on DEV only. Step 2 (IBKR manual import): batch 2a (adapter) accepted and complete 2026-12-16; batch 2b (adoption safeguards) accepted and complete 2026-12-16, on DEV only; batch 2c (server preview and confirm) accepted and complete 2026-12-17, with the report-coverage amendment, on DEV only; batch 2d (import page) accepted and complete 2026-12-17, with two amendments, on DEV only; batch 2e: baselines established, and historical adoption (428 keys) accepted and complete on DEV 2026-12-17 (§16). The native IBKR import now requires the account-numbered **HoldingsHub Export v2** report: ACCEPTED AND COMPLETE on DEV 2026-12-17 (Steps A–D, S3/S4 tests, browser acceptance; §16). **First genuine IBKR import** (report N1, 64 new transactions, assets EL and SNDK) completed, verified and reconciled on DEV 2026-12-17 (Steps 1–8 accepted); duplicate re-import test (Step 9) passed and accepted 2026-12-18. **The native IBKR importer (step 2) is ACCEPTED AND COMPLETE on DEV (2026-12-18)**; nothing from it is on PROD (§16). |
 | **Scope** | Enhancement of the existing import subsystem (see `CLAUDE.md`, "Broker Ingestion Initiative"). Not an application redevelopment. |
 | **Related** | `docs/ACCOUNTING.md` (accounting contract), `importers/powerquery/README.md` (current Power Query logic), `tools/broker-retrieval/README.md` (proven retrieval tools) |
 
@@ -219,7 +219,7 @@ Instrument maps become broker-qualified `asset_aliases` rows (data only). A `tra
    6. ACCOUNTING.md amendment: **done** 2026-12-16 (§15).
 
    **The shared foundation is complete (2026-12-16), on DEV only.** Nothing from it is on PROD (§15, production prerequisites).
-2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batch 2c **accepted** 2026-12-17; batch 2d (import page) **accepted** 2026-12-17; batch 2e to follow (§16).
+2. **IBKR manual import** (adapter, broker mode on the import page, adoption on refreshed DEV). Batch 2a (adapter) **accepted** 2026-12-16; batch 2b (adoption safeguards) **accepted** 2026-12-16; batch 2c **accepted** 2026-12-17; batch 2d (import page) **accepted** 2026-12-17; batch 2e (baselines and historical adoption) **accepted** 2026-12-17; HoldingsHub Export v2 **accepted** 2026-12-17; first genuine import **completed and reconciled** on DEV 2026-12-17; duplicate re-import test **passed** 2026-12-18. **Step 2 accepted and complete on DEV 2026-12-18** (§16); not on PROD.
 3. **T212 manual import.**
 4. **IBKR + T212 automation on DEV, supervised.** Includes:
    - new T212 keys
@@ -1068,3 +1068,56 @@ Every run had 0 new, deferred, review or rejected rows and no holds, and its rep
 - **Operational validation, summer time (Essential before relying on summer reports).** The US Eastern zone is evidenced only by winter samples (EST, UTC−5). The summer offset (EDT, UTC−4, from 14 March 2027 until 7 November 2027) is an assumption taken from the time-zone database. Check it on the first v2 report generated in that period: compare the header's generation time with the actual time the report was run. Expected: the header shows the US Eastern clock time, 4 hours behind UTC (5 hours behind UK summer time, BST, in the weeks when only one country has changed its clocks). If it differs, stop native IBKR imports until `adapters/ibkrTime.ts` is corrected.
 
 *Recorded (Desirable, deferred):* the EOS second figure (equals sum(Proceeds) for FXTR and sum(Amount) for CTRN in every sample; undocumented) as an extra control; reassessing the separate automation "control query" (§5) now that v2 states its period.
+
+**First genuine IBKR import (DEV, 2026-12-17/18; Steps 1–9 ACCEPTED).** The first import of genuinely new transactions through the native v2 importer and the import page. Plan approved 2026-12-17; each write step approved separately. Evidence is in the protected store, never committed: `dryruns/first-genuine-import/` (Steps 1–3) and `migrations/first-genuine-import/` (Steps 4–8, with README, scripts and SHA-256 sums).
+
+*Reports* (protected store, SHA-256 prefixes; reconciliation date agreed as 16 December 2026):
+- N1 `8e83b44bb09c`: HoldingsHub Export v2, 2026-01-01 to 2026-12-16, generated 2026-12-17 15:23:26 US Eastern (EST).
+- A1 `5eb00347d70b` and A2 `fce7f195d2da`: daily Activity Statements for the ISA and TRD accounts, 16 December 2026 (CSV).
+
+*Steps 1–3 (read-only).*
+- v2 structure, account identity (both account numbers equal the DEV links and the statements) and the report-stated period all passed.
+- Historical matching: N1 equals S4 for 1 Jan to 25 Sep (104 rows, keys and order) and the earlier 2026 report `3fbff4c1ae8f` for 1 Jan to 13 Dec (163 rows). IBKR restated nothing.
+- Dry run: 104 already imported (ISA 79, TRD 25) and **64 new** (ISA 54, TRD 10): the 59 reference rows plus 5 dated 15 Dec (ISA: EL dividend, its withholding tax, FXM; TRD: SNDK buy of 3, FXM). 0 adopted, deferred, review, rejected or held. No deferred FXM (no FX activity on 16 Dec). Controls passed: 604 data lines, 168 rows, FX exact (ISA −10.978051, TRD 56.354714). No ADR fee after the baseline.
+- New assets, verified against IBKR's instrument records: EL = Estée Lauder Companies Class A (ISIN US5184391044, NYSE, USD); SNDK = Sandisk Corp (ISIN US80004C2008, NASDAQ, USD). Not the existing ELF asset.
+
+*Step 4: backup and rollback.*
+- Backup `backups/dev-pre-first-genuine-import-20261217T210339Z.dump` (SHA-256 `add7788029ae…`, read-only).
+- Restore test, using the established procedure (`pg_restore --no-owner` as `postgres` into a scratch database, since dropped): the usual 31 errors, all Supabase platform objects. A first attempt without `--no-owner` gave 150 errors (ownership statements for Supabase's internal roles), not a backup fault. Identical to live: data in all 63 tables of every schema (including the authentication tables), everything in `public` (owners, grants, row-level security, policies), indexes, constraints, triggers and extensions. Not reproducible without the Supabase superuser: platform object ownership, platform default privileges, two extension functions and database-level settings. A superuser restore was not run; the user accepted the backup for this DEV import.
+- **Rollback rehearsed** on a scratch database: one transaction empties the 12 `public` tables and reloads them from the backup in foreign-key order (`rollback-rehearsal/rollback-app-tables.sql`, run as `postgres`). After a simulated import it returned every `public` table and all 1,792 row hashes to the before-snapshot, with 0 differences outside `public`. Live use needs approval, with the DEV app stopped.
+- Recorded separately as an infrastructure task (not HoldingsHub work): a full Supabase disaster-recovery rehearsal (`~/claude-infra-handoff/2026-12-17-lxc223-supabase-dr-rehearsal.md`).
+
+*Step 5: assets.* The automatic lookup returned no name or currency for either ticker, so the user entered them manually on the import page: EL "Estée Lauder Companies" (stored without "Class A"; display label only) and SNDK "Sandisk Corp", both USD, price multiplier 1. Only `assets` changed (+2; the other 70 rows identical). The pre-confirm dry run with the real assets was identical to the Step 2 plan.
+
+*Step 6: import.* The user confirmed in the browser: run `81281850…` **complete on the first attempt**, 64 inserted, 0 adopted, read-back 64 of 64, no transfers. Coverage `report_metadata`, **verified**, 2026-01-01 to 2026-12-16.
+
+*Step 7: verification (read-only).*
+- Only `transactions` (+64) and `import_runs` (+1) changed. All 1,792 earlier rows (including the 428 keys) are byte-identical; functions are unchanged.
+- The 64 rows carry exactly the planned keys, are equal field by field to N1's adapter output, are dated 2026-09-28 to 2026-12-15 and have strictly increasing `created_at`.
+- The verified import position (`importPositions`, verified only) is **2026-12-16** for both IBKR portfolios: the first broker-verified coverage. The four historical runs remain user-stated.
+- The five other portfolios and the whole snapshot as at 25 September (all 7 portfolios and global totals) are unchanged. Global cash and share changes equal the IBKR changes. Global AMD base cost is not comparable because Definition B is not active globally for a ticker also held in a USD-base portfolio (ACCOUNTING.md §9).
+
+*Step 8: reconciliation with the 16 December statements (agreed mixed-currency rule, §8; no tolerance).*
+
+| | IBKR ISA STK | IBKR TRD STK |
+|---|---|---|
+| 1. Currency balances (25 Sep statement + N1 movements = 16 Dec statement) | GBP 589.311860, USD 0: equal | GBP 5.827465, USD 1,010.674185: equal |
+| 2. HoldingsHub cash vs statement GBP + GBP cost of foreign cash | £589.31 = £589.31 (exact difference −0.000011, as at baseline) | £763.11 vs £763.39: difference −0.277262 = the approved items (−0.281261 ADR fees, +0.004000 IBKR side) and −0.0000007 rounding, as at baseline |
+| 3. Revaluation | none | £34.655849 = IBKR's unrealised gain (6-decimal USD quantity) |
+| Holdings | 16/16 quantities equal | 3/3 equal (SNDK 13, SOFI 100, WYNN 50) |
+
+No new reconciling item arose. For information: native cost basis equals IBKR's for every holding except PLTR and POLB.L, which carry transferred cost basis. Both are unchanged by this import.
+
+*Step 9: duplicate re-import of N1 (2026-12-18).*
+- Before: DEV identical to the Step 7 state (all tables and the 1,856 transaction row hashes). Dry runs before and after the browser preview were identical (apart from timestamps): **168 already imported** (ISA 133, TRD 35); 0 new, adopted, deferred, review or rejected; no holds or hard stops.
+- Browser preview: matched the dry run. Database unchanged (tables, row hashes, functions); the stored report is the same N1 file and no new store file was written.
+- Confirm (user, once, approved): run `acf8339f…`, status **`nothing_new`**, 0 inserted, 0 adopted; coverage `report_metadata`, verified, 2026-01-01 to 2026-12-16; controls 604 lines, 168 rows, FX exact.
+- After (read-only): only `import_runs` changed (5 → 6; the earlier 5 byte-identical). Transactions 1,856 (row hashes identical, none created), 492 source keys, 72 assets, functions unchanged. Accounting snapshots (current, and as at 25 September) byte-identical to the Step 7 snapshots. Verified import position still 2026-12-16 for both IBKR portfolios.
+- Evidence: `dryruns/first-genuine-import/` (dry runs f, g) and `migrations/first-genuine-import/` (fp-8, fp-9, accounting-3), with SHA-256 sums.
+
+**Native IBKR importer: ACCEPTED AND COMPLETE on DEV (2026-12-18).** Step 2 of the delivery sequence (§11) is closed on DEV. The next delivery step is not started and needs its own approval.
+
+*Outstanding:*
+- Operational validation, summer time (above): first v2 report generated 14 March–7 November 2027.
+- Desirable (deferred): a second, differently dated overlapping report; the EL display name ("Class A" omitted); the UI and privacy items recorded for the v2 batch.
+- PROD: untouched. Every PROD step (migrations, report store, account references, pre-C15 correction, baselines, adoption, assets, imports) needs its own approval.
