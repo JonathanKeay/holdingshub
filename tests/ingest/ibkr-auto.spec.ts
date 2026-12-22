@@ -24,6 +24,7 @@ import { confirmIngest } from '@/lib/ingest/commit';
 import { lastBindingReconciliation } from '@/lib/ingest/ibkrAutomationControl';
 import { storeReport } from '@/lib/ingest/reportStore';
 import type { ObserveReportInput } from '@/lib/ingest/ibkrObserve';
+import { previewIbkrImport, planIbkrReportReadOnly } from '@/lib/ingest/ibkrImport';
 
 const U = '00000000-0000-0000-0000-0000000000a1';
 const CASH = '00000000-0000-0000-0000-0000000000c1';
@@ -137,7 +138,8 @@ describe('notification rules', () => {
     for (const [r, e] of [['reconciliation_mismatch', 'reconciliation_mismatch'], ['new_reconciling_item', 'new_reconciling_item'], ['retrieval_permanent', 'access_rejected'],
       ['no_held_run', 'held_run'], ['readback_mismatch', 'held_run'], ['needs_assets', 'action_new_asset'], ['no_security_transfers', 'action_transfer'],
       ['coverage_gap_before_report', 'coverage_gap'], ['IBKR.report_malformed', 'report_refused'], ['recovery_failed', 'recovery_failed'],
-      ['plan_ready', 'action_review'], ['engine_self_check', 'attempt_failed'], ['something_never_seen', 'attempt_failed']] as const) {
+      ['plan_ready', 'action_review'], ['engine_self_check', 'attempt_failed'], ['something_never_seen', 'attempt_failed'],
+      ['insertion_hold', 'action_review'], ['insertion_hold_pending', 'action_review'], ['hold_plan_changed', 'action_review']] as const) {
       expect(notificationFor([r]), r).toEqual({ event: e, timing: 'prompt' });
     }
   });
@@ -378,6 +380,55 @@ describe('binding only on the data as committed; recovery before anything else',
     const p = await preflight();
     expect(p).toMatchObject({ outcome: 'stopped', reasons: ['recovery_failed'] });
     expect(readBinding(automatedRuns()[0])).toBeNull();
+  });
+});
+
+describe('Step 6: one-time hold before the first genuine automatic insertion', () => {
+  const HOLD = { insertionHold: { mode: 'hold' as const } };
+  it('holds new transactions: nothing imported, no commit, the exact report and plan recorded, review notified at once', async () => {
+    const r = await attempt(HOLD);
+    expect(r).toMatchObject({ outcome: 'stopped', reasons: ['insertion_hold'], commit: null, binding: null, inflightRunId: null });
+    expect(r.notification).toEqual({ event: 'action_review', timing: 'prompt' });
+    expect(r.hold).toMatchObject({ v2Sha256: sha(V2()), controlSha256: sha(CTL()), planFingerprint: r.observe!.plan!.fingerprint, newRows: 3, reconciliationDate: D });
+    expect(inflight).toEqual([]);
+    expect(importedRows()).toHaveLength(0);
+    expect(db.rpcCalls.filter((c) => c.p_rows)).toHaveLength(0);
+    expect(automatedRuns()).toEqual([expect.objectContaining({ status: 'failed', error_code: 'insertion_hold' })]);
+  });
+  it('the held plan fingerprint is exactly the one the import page preview shows for that report', async () => {
+    const r = await attempt(HOLD);
+    const p = await previewIbkrImport({ supabase: db.client(), userId: U, now: NOW, report: { bytes: V2(), sha256: sha(V2()) } });
+    expect(p.report?.sha256).toBe(r.hold!.v2Sha256);
+    expect(p.fingerprint).toBe(r.hold!.planFingerprint);
+  });
+  it('does not hold when there is nothing new (bound normally)', async () => {
+    await attempt();
+    const r = await attempt(HOLD);
+    expect(r).toMatchObject({ outcome: 'nothing_new', hold: null, binding: { status: 'ok' } });
+  });
+  it('a release with exactly the approved plan imports and binds as usual', async () => {
+    const held = await attempt(HOLD);
+    const r = await attempt({ insertionHold: { mode: 'release', planFingerprint: held.hold!.planFingerprint } });
+    expect(r).toMatchObject({ outcome: 'imported', hold: null, binding: { status: 'ok', equalsProjection: { ok: true } } });
+    expect(r.commit!.counts).toMatchObject({ inserted: 3 });
+    expect(importedRows()).toHaveLength(3);
+  });
+  it('a release refuses a plan that is not exactly the approved one: nothing imported', async () => {
+    await attempt(HOLD);
+    const r = await attempt({ insertionHold: { mode: 'release', planFingerprint: '0'.repeat(64) } });
+    expect(r).toMatchObject({ outcome: 'stopped', reasons: ['hold_plan_changed'], commit: null });
+    expect(r.notification).toEqual({ event: 'action_review', timing: 'prompt' });
+    expect(importedRows()).toHaveLength(0);
+  });
+  it('a release refuses when the data changed the plan in the meantime (here: the rows were imported manually)', async () => {
+    const held = await attempt(HOLD);
+    const p: any = await planIbkrReportReadOnly({ supabase: db.client(), userId: U, now: NOW, bytes: V2() });
+    await confirmIngest({ supabase: db.client(), userId: U, runId: randomUUID(), approvedFingerprint: p.plan.fingerprint, origin: 'manual', broker: 'IBKR',
+      coverage: { from: p.period.from, to: p.period.to, completeThrough: p.period.to }, coverageSource: 'report_metadata',
+      portfolioIds: p.portfolios.map((x: any) => x.id), rows: p.rows, report: { sha256: sha(V2()), filename: 't', path: 'mem' }, now: () => NOW.getTime() });
+    const r = await attempt({ insertionHold: { mode: 'release', planFingerprint: held.hold!.planFingerprint } });
+    expect(r).toMatchObject({ outcome: 'stopped', reasons: ['hold_plan_changed'], commit: null });
+    expect(importedRows()).toHaveLength(3); // only the manual import's rows
   });
 });
 

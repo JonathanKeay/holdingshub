@@ -1,0 +1,17 @@
+# HoldingsHub IBKR automation: one automatic attempt (Step 6; DEV). systemd user unit.
+# Exit codes 3 (paused), 4 (stopped, incl. a hold) and 5 (another attempt holds the lock)
+# are normal outcomes; only a crash (1) or a refusal (2) counts as a failure and
+# triggers the crash notifier.
+[Unit]
+Description=HoldingsHub IBKR automation attempt (DEV)
+OnFailure=holdingshub-ibkr-crash.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/holdingshub
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UMask=0077
+Nice=10
+ExecStart=/opt/holdingshub/node_modules/.bin/tsx tools/ibkr-automation/run.ts --auto --scheduled
+SuccessExitStatus=3 4 5
+TimeoutStartSec=45min

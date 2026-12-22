@@ -176,6 +176,17 @@ async function main() {
       && rs.map((x: any) => x.error_code).sort().join() === 'automation_state_changed,ledger_changed', rs.map((x: any) => [x.status, x.error_code]));
   }
 
+  // 2b. Step 6 one-time hold, through the real database: new rows held, nothing written but a failed run; a release must match exactly.
+  {
+    const r = await attempt({ insertionHold: { mode: 'hold' } });
+    check('2b the hold keeps the 3 new rows out: nothing imported, a failed insertion_hold run, the exact report and plan recorded',
+      r.outcome === 'stopped' && r.reasons[0] === 'insertion_hold' && imported() === 0 && r.commit === null
+      && r.hold?.newRows === 3 && r.hold.v2Sha256 === sha(v2) && r.hold.planFingerprint === r.observe?.plan?.fingerprint
+      && runs().some((x: any) => x.status === 'failed' && x.error_code === 'insertion_hold'), { outcome: r.outcome, reasons: r.reasons, hold: r.hold });
+    const r2 = await attempt({ insertionHold: { mode: 'release', planFingerprint: 'f'.repeat(64) } });
+    check('2b a release with a plan that is not the held one is refused: nothing imported', r2.outcome === 'stopped' && r2.reasons[0] === 'hold_plan_changed' && imported() === 0, r2.reasons);
+  }
+
   // 3. Data changed between the commit and the binding: the run stays unreconciled.
   let firstRun = '';
   {

@@ -235,6 +235,10 @@ const PROMPT: Record<string, NotifyEvent> = {
   engine_self_check: 'attempt_failed',
   self_check_failed: 'attempt_failed',
   recovery_failed: 'recovery_failed',
+  // Step 6 one-time hold: new transactions await the owner's review (reminded once a day while pending).
+  insertion_hold: 'action_review',
+  insertion_hold_pending: 'action_review',
+  hold_plan_changed: 'action_review',
 };
 /** Already notified when the pause was recorded (or shown as the pause itself): no message. */
 const SILENT = new Set(['automation_paused', 'automation_not_paused']);

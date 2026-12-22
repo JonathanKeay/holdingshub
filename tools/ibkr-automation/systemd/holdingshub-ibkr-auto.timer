@@ -1,0 +1,15 @@
+# Attempts at 13:00, 16:00 and 20:00 UK time (summer time handled by systemd).
+# Persistent: a time missed while the machine was off runs once on return.
+[Unit]
+Description=HoldingsHub IBKR automation schedule (DEV)
+
+[Timer]
+OnCalendar=*-*-* 13:00:00 Europe/London
+OnCalendar=*-*-* 16:00:00 Europe/London
+OnCalendar=*-*-* 20:00:00 Europe/London
+Persistent=true
+AccuracySec=1min
+Unit=holdingshub-ibkr-auto.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,12 @@
+# Daily at 21:00 UK time, after the final attempt. Persistent: a missed check runs once on return.
+[Unit]
+Description=HoldingsHub IBKR automation health check schedule (DEV)
+
+[Timer]
+OnCalendar=*-*-* 21:00:00 Europe/London
+Persistent=true
+AccuracySec=1min
+Unit=holdingshub-ibkr-health.service
+
+[Install]
+WantedBy=timers.target

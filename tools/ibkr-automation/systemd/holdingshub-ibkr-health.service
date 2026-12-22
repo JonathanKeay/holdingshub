@@ -1,0 +1,13 @@
+# HoldingsHub IBKR automation daily health check: token expiry, overdue, Monday heartbeat (Step 6; DEV).
+[Unit]
+Description=HoldingsHub IBKR automation health check (DEV)
+OnFailure=holdingshub-ibkr-crash.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/holdingshub
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+UMask=0077
+Nice=10
+ExecStart=/opt/holdingshub/node_modules/.bin/tsx tools/ibkr-automation/health.ts
+TimeoutStartSec=60min

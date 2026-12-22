@@ -27,6 +27,10 @@ const REASONS: Record<string, string> = {
   run_in_progress: 'an earlier automatic attempt was still in progress',
   recovery_incomplete: 'an automatic import has not finished yet',
   status_unverified: 'the database could not confirm the outcome; the next attempt checks it',
+  // Step 6 (one-time hold before the first genuine automatic insertion)
+  insertion_hold: 'new transactions were found and are held for your review before the first automatic import',
+  insertion_hold_pending: 'new transactions are held for your review; automatic imports wait for your decision',
+  hold_plan_changed: 'the held transactions changed since your review; nothing was imported',
 };
 
 /** A short phrase for a recorded reason code (unknown codes shown as they are). */

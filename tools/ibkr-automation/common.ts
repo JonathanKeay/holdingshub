@@ -47,7 +47,9 @@ export type Config = { ownerUserId: string; portfolios: { id: string; importName
   /** Step 5: auto mode is allowed only when the owner sets this to true (and the job is run with --auto). */
   autoConfirm: boolean;
   /** Step 5: send a daily success message (supervision period only). */
-  dailySuccess: boolean };
+  dailySuccess: boolean;
+  /** Step 6: hold new transactions for the owner's review until the first genuine automatic insertion has been watched. */
+  holdNewRows: boolean };
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function loadConfig(file: string): Config {
@@ -61,8 +63,9 @@ export function loadConfig(file: string): Config {
   if (typeof c.stateDir !== 'string') refuse('the configuration needs stateDir (an absolute owner-only folder).');
   if (c.autoConfirm !== undefined && typeof c.autoConfirm !== 'boolean') refuse('autoConfirm must be true or false.');
   if (c.dailySuccess !== undefined && typeof c.dailySuccess !== 'boolean') refuse('dailySuccess must be true or false.');
+  if (c.holdNewRows !== undefined && typeof c.holdNewRows !== 'boolean') refuse('holdNewRows must be true or false.');
   return { ownerUserId: c.ownerUserId, portfolios: c.portfolios.map((p: any) => ({ id: p.id, importName: p.importName })), stateDir: c.stateDir,
-    autoConfirm: c.autoConfirm === true, dailySuccess: c.dailySuccess === true };
+    autoConfirm: c.autoConfirm === true, dailySuccess: c.dailySuccess === true, holdNewRows: c.holdNewRows === true };
 }
 
 export function devEnv(): Record<string, string> {
@@ -135,7 +138,7 @@ export const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/
  * `<stateDir>/job.lock`, held by this process until it exits (also when it
  * crashes: the kernel releases it). Refuses if another attempt holds it.
  */
-export function takeJobLock(stateDir: string): void {
+export function takeJobLock(stateDir: string, waitSeconds = 0): void {
   const file = path.join(stateDir, 'job.lock');
   if (existsSync(file)) {
     const st = lstatSync(file);
@@ -143,7 +146,7 @@ export function takeJobLock(stateDir: string): void {
   }
   const fd = openSync(file, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_APPEND | fsc.O_NOFOLLOW, 0o600);
   // flock(1) locks the open file description it inherits as fd 3; the lock stays with this process's fd.
-  const r = spawnSync('flock', ['-n', '-E', '73', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
+  const r = spawnSync('flock', [...(waitSeconds > 0 ? ['-w', String(waitSeconds)] : ['-n']), '-E', '73', '3'], { stdio: ['ignore', 'ignore', 'pipe', fd] });
   if (r.error) refuse(`the job lock could not be taken (${r.error.message}).`);
   if (r.status === 73) { console.error('REFUSED: another automation attempt is running (job lock held).'); process.exit(EXIT_LOCKED); }
   if (r.status !== 0) refuse(`the job lock could not be taken (flock exit ${r.status}).`);

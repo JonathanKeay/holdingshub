@@ -40,7 +40,7 @@ npx tsx tools/ibkr-automation/observe.ts --v2 FILE --control FILE          # rep
 ## Auto mode (Step 5, DEV)
 
 ```
-npx tsx tools/ibkr-automation/run.ts --auto [--config FILE] [--state-dir DIR] [--final-attempt] [--dry-notify]
+npx tsx tools/ibkr-automation/run.ts --auto [--scheduled | --final-attempt] [--dry-notify] [--config FILE] [--state-dir DIR]
 ```
 
 - **Enabled only deliberately**: needs `--auto` **and** `"autoConfirm": true` in the configuration file
@@ -57,7 +57,51 @@ npx tsx tools/ibkr-automation/run.ts --auto [--config FILE] [--state-dir DIR] [-
 - **Notifications** (`tools/notify/pushover_notify.py`): owner-needed conditions at once; retryable
   failures only with `--final-attempt`; at most one message per event per UK day. `--dry-notify`
   prints instead of sending.
-- **Exit codes**: 0 imported / nothing new / skipped; 3 paused; 4 stopped (including failed retrieval
-  or an import awaiting recovery); 5 another attempt holds the lock; 2 refused.
+- **Exit codes**: 0 imported / nothing new / skipped; 3 paused; 4 stopped (including failed retrieval,
+  an import awaiting recovery or a hold); 5 another attempt holds the lock; 2 refused; 1 crashed.
 - Shared helpers are in `common.ts` (moved unchanged from `observe.ts`).
 
+
+## Schedule and supervision (Step 6, DEV)
+
+**Schedule** (systemd *user* units in `systemd/`; `systemd/install.sh` installs them and never enables
+a timer; `install.sh --uninstall` removes them):
+
+| Unit | What it does |
+|---|---|
+| `holdingshub-ibkr-auto.timer` | attempts at 13:00, 16:00 and 20:00 UK time (summer time handled by systemd); a time missed while the machine was off runs **once** on return (`Persistent=true`) |
+| `holdingshub-ibkr-auto.service` | `run.ts --auto --scheduled`; an attempt from 19:30 UK is the day's final attempt. Exit codes 3, 4 and 5 are normal outcomes |
+| `holdingshub-ibkr-health.timer` / `.service` | daily health check at 21:00 UK |
+| `holdingshub-ibkr-crash.service` | started by systemd when an attempt or the health check fails (crash or refusal): "job stopped unexpectedly", at most once per UK day |
+
+Enabling the schedule is a separate, approved step: `loginctl enable-linger jonathan` (once, as root,
+so the jobs run while nobody is logged in), then
+`systemctl --user enable --now holdingshub-ibkr-auto.timer holdingshub-ibkr-health.timer`.
+Only one environment may run the schedule (DEV timers off before production runs it).
+
+**Health check** (`health.ts`; read-only towards the database; writes only `<stateDir>/health-state.json`
+and `<stateDir>/health-log.jsonl`; waits for a running attempt to finish):
+- Flex token expiry from `IBKR_FLEX_TOKEN_EXPIRES=YYYY-MM-DD` in `ibkr-flex-queries.env` (only that line
+  is read): one warning in the 30-day band, daily from 7 days and after expiry. Blank = "needs attention"
+  in the weekly message.
+- "No successful reconciliation for three days" (the import page's overdue rule: business days, UK and
+  US holidays excluded), once a day while it applies, in auto mode only.
+- Mondays (UK): the weekly message, *healthy* only when nothing is open (auto mode, reconciled, not
+  overdue, not paused, no held import, nothing awaiting reconciliation, no pending hold, token date
+  recorded and not within 30 days, no crash in the last seven days).
+- `--crash-notify` is the crash notifier. Test options (only with `--dry-notify`): `--today`,
+  `--token-expires`; `--weekly-now` sends the weekly message on any day.
+
+**One-time hold** (`"holdNewRows": true` in the configuration, for the first genuine automatic
+insertion): an attempt that would insert new transactions imports nothing, records the exact report
+and plan in `auto-state.json` and sends "action needed". Later attempts stop without retrieving
+until the owner decides. To approve, open the latest retrieved report's preview on the Import page,
+check the rows, and compare *SHA-256* and *Plan fingerprint* under Technical with the hold, then:
+
+```
+npx tsx tools/ibkr-automation/run.ts --auto --release-hold V2_SHA256 --plan PLAN_FINGERPRINT
+```
+
+The release uses exactly the held stored reports (no new retrieval) and imports only if the plan is
+still exactly the approved one (otherwise `hold_plan_changed`, nothing imported). `--clear-hold`
+discards a hold instead. Afterwards, remove `"holdNewRows"` from the configuration.

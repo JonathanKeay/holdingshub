@@ -79,7 +79,23 @@ export type AutoRecord = {
   notification: Notification | null;
   /** The run id written to the job's in-flight file before the commit (null: no commit attempted). */
   inflightRunId: string | null;
+  /** Step 6: new transactions held for the owner's review before the first genuine automatic insertion (nothing imported). */
+  hold: InsertionHold | null;
 };
+
+/**
+ * Step 6 one-time hold (approved 2026-12-22): until the first genuine automatic
+ * insertion has been watched, an attempt that would insert rows imports nothing
+ * and records exactly which report and plan it found. The owner reviews that
+ * report's preview (SHA-256 and plan fingerprint shown under Technical); a
+ * release attempt then uses exactly those stored reports and must re-plan to
+ * exactly the approved fingerprint, or nothing is imported.
+ */
+export type InsertionHold = {
+  v2Sha256: string; controlSha256: string; planFingerprint: string; newRows: number; newRowTypes: Record<string, number>;
+  reconciliationDate: string; requestedUtc: { v2: string | null; control: string | null }; receivedUtc: { v2: string | null; control: string | null };
+};
+export type InsertionHoldMode = { mode: 'hold' } | { mode: 'release'; planFingerprint: string };
 
 export type RecoveryResult = {
   runId: string; statusBefore: string; statusAfter: string | null;
@@ -98,7 +114,7 @@ function newRecord(stage: AutoRecord['stage'], c: Common): AutoRecord {
   return {
     kind: 'ibkr_auto_run', version: 1, mode: 'auto', stage, attemptId: c.attemptId, startedAtUtc: c.now.toISOString(), finishedAtUtc: '',
     outcome: 'stopped', reasons: [], summary: '', reconciliationDate: null, recovery: [], skip: null, observe: null, commit: null,
-    binding: null, bindingDeferred: null, failedRunId: null, pause: null, notification: null, inflightRunId: null,
+    binding: null, bindingDeferred: null, failedRunId: null, pause: null, notification: null, inflightRunId: null, hold: null,
   };
 }
 function finish(r: AutoRecord): AutoRecord {
@@ -345,6 +361,8 @@ export async function ibkrAutoPreflight(c: Common): Promise<AutoRecord> {
 export async function ibkrAutoAttempt(c: Common & {
   v2: ObserveReportInput; control: ObserveReportInput; previous?: PreviousObserve | null;
   beforeCommit: (info: { runId: string; attemptId: string; v2Sha256: string; controlSha256: string; planFingerprint: string }) => Promise<void> | void;
+  /** Step 6: hold new rows for review, or release exactly the approved plan. Absent: neither. */
+  insertionHold?: InsertionHoldMode;
 }): Promise<AutoRecord> {
   const rec = newRecord('attempt', c);
   const sb = c.supabase;
@@ -407,6 +425,26 @@ export async function ibkrAutoAttempt(c: Common & {
     if (!obs.plan || !figures || !obs.reconciliationDate || !fpChecked || obs.dataFingerprint.unchanged !== true || !header) {
       rec.outcome = 'stopped';
       await fail(['attempt_error'], 'The pre-import check did not produce a complete result. Nothing imported.', c.v2.sha256);
+      rec.notification = notificationFor(rec.reasons);
+      return finish(rec);
+    }
+
+    // ---- Step 6 one-time hold: nothing is imported until the owner has approved exactly this report and plan.
+    if (c.insertionHold?.mode === 'hold' && obs.plan.newRows > 0) {
+      rec.hold = {
+        v2Sha256: c.v2.sha256, controlSha256: c.control.sha256, planFingerprint: obs.plan.fingerprint, newRows: obs.plan.newRows,
+        newRowTypes: { ...obs.plan.newRowTypes }, reconciliationDate: obs.reconciliationDate,
+        requestedUtc: { v2: c.v2.requestedUtc ?? null, control: c.control.requestedUtc ?? null },
+        receivedUtc: { v2: c.v2.receivedUtc ?? null, control: c.control.receivedUtc ?? null },
+      };
+      rec.outcome = 'stopped';
+      await fail(['insertion_hold'], `${obs.plan.newRows} new transaction(s) found and held for your review before the first automatic insertion. Nothing imported.`, c.v2.sha256);
+      rec.notification = notificationFor(rec.reasons);
+      return finish(rec);
+    }
+    if (c.insertionHold?.mode === 'release' && obs.plan.fingerprint !== c.insertionHold.planFingerprint) {
+      rec.outcome = 'stopped';
+      await fail(['hold_plan_changed'], 'The plan is no longer exactly the one approved (the data or the report changed). Nothing imported.', c.v2.sha256);
       rec.notification = notificationFor(rec.reasons);
       return finish(rec);
     }
