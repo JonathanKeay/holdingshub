@@ -323,6 +323,8 @@ export type AutomationStatus = {
     projectionPassed: boolean;
     /** The day's final scheduled attempt (failures are reported only after it, or once the day has passed). */
     finalOfDay: boolean;
+    /** Step 5: a condition that needs the owner, reported at once (not only after the final attempt). Optional; absent = false. */
+    reportNow?: boolean;
   };
   /** The latest attempt whose projected reconciliation passed (carried forward). */
   lastProjectionPassed: { reconciliationDate: string; atUtc: string; attemptId: string } | null;
@@ -347,6 +349,7 @@ export function validAutomationStatus(o: unknown): AutomationStatus | null {
   if (!Array.isArray(a.reasons) || a.reasons.length > 20 || !a.reasons.every((x: unknown) => typeof x === 'string' && OUTCOME_RE.test(x))) return null;
   if (!(a.reconciliationDate === null || (typeof a.reconciliationDate === 'string' && ISO_DATE_RE.test(a.reconciliationDate)))) return null;
   if (typeof a.projectionPassed !== 'boolean' || typeof a.finalOfDay !== 'boolean') return null;
+  if (a.reportNow !== undefined && typeof a.reportNow !== 'boolean') return null;
   const lp = r.lastProjectionPassed;
   if (!(lp === null || (lp && typeof lp.reconciliationDate === 'string' && ISO_DATE_RE.test(lp.reconciliationDate)
     && typeof lp.atUtc === 'string' && ISO_INSTANT_RE.test(lp.atUtc) && typeof lp.attemptId === 'string' && lp.attemptId.length <= 64))) return null;
@@ -357,7 +360,8 @@ export function validAutomationStatus(o: unknown): AutomationStatus | null {
     kind: 'ibkr-automation-status', version: 1, ownerUserId: r.ownerUserId, mode: r.mode,
     scope: { portfolios: ps.map((p: any) => ({ id: p.id, importName: p.importName })) },
     lastAttempt: { attemptId: a.attemptId, finishedAtUtc: a.finishedAtUtc, outcome: a.outcome, reasons: [...a.reasons],
-      reconciliationDate: a.reconciliationDate, projectionPassed: a.projectionPassed, finalOfDay: a.finalOfDay },
+      reconciliationDate: a.reconciliationDate, projectionPassed: a.projectionPassed, finalOfDay: a.finalOfDay,
+      ...(a.reportNow === true ? { reportNow: true } : {}) },
     lastProjectionPassed: lp ? { reconciliationDate: lp.reconciliationDate, atUtc: lp.atUtc, attemptId: lp.attemptId } : null,
     reports: rp ? { v2Sha256: rp.v2Sha256, controlSha256: rp.controlSha256, receivedAtUtc: rp.receivedAtUtc } : null,
   };

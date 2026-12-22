@@ -61,6 +61,11 @@ CATALOGUE = {
     "token_expiring": (("broker", "days"), "The {broker} access token expires in {days} day(s). Create a new token and "
                                            "store it with the credentials script."),
     "daily_success": (("broker", "date"), "{broker} automation completed: reconciled as at {date}."),
+    # Step 5 (2026-12-22)
+    "attempt_failed": (("broker",), "{broker} automated import did not complete. Nothing further was imported. "
+                                   "Check the Import page."),
+    "recovery_failed": (("broker",), "{broker} automated import could not be reconciled after it was saved. "
+                                    "Automatic imports are stopped until this is resolved. Check the Import page."),
 }
 
 _secret = []

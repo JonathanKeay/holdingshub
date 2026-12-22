@@ -52,7 +52,8 @@ const req = (over: Record<string, unknown> = {}) => ({
 });
 async function commit(v2 = v2Report()) {
   const p: any = await planIbkrReportReadOnly({ supabase: db.client(), userId: U, now: NOW, bytes: v2 });
-  return confirmIngest({ supabase: db.client(), userId: U, runId: randomUUID(), approvedFingerprint: p.plan.fingerprint, origin: 'automated', broker: 'IBKR',
+  // Step 5: the reconciliation functions do not depend on the run's origin; a manual run needs no automation guard.
+  return confirmIngest({ supabase: db.client(), userId: U, runId: randomUUID(), approvedFingerprint: p.plan.fingerprint, origin: 'manual', broker: 'IBKR',
     coverage: { from: p.period.from, to: p.period.to, completeThrough: p.period.to }, coverageSource: 'report_metadata',
     portfolioIds: p.portfolios.map((x: any) => x.id), rows: p.rows, report: { sha256: 'a'.repeat(64), filename: 't', path: 'mem' }, now: () => NOW.getTime() });
 }
@@ -127,6 +128,14 @@ describe('ledger projection (broker-neutral)', () => {
     const mem = await figuresFromSnapshot(s, D);
     const live = await liveEngineFigures(db.client(), [PISA, PTRD], D);
     expect(compareFigures(mem, live)).toEqual([]);
+    // Step 5: figures read back from the database (jsonb) have their keys reordered; values still compare exactly.
+    const reorder = (v: any): any => (Array.isArray(v) ? v.map(reorder) : v && typeof v === 'object'
+      ? Object.fromEntries(Object.keys(v).reverse().map((k) => [k, reorder(v[k])])) : v);
+    expect(compareFigures(reorder(mem), live)).toEqual([]);
+    const id = Object.keys(mem)[0];
+    const changed = reorder(mem);
+    changed[id].engineCash = changed[id].engineCash.map((c: any) => ({ ...c, balance: c.balance + 0.01 }));
+    expect(compareFigures(changed, live)).toHaveLength(1);
     expect(mem[PISA].exactCash).toEqual({ GBP: '500' });
   });
   it('the self-check fails when the database changes between the snapshot and the live read', async () => {

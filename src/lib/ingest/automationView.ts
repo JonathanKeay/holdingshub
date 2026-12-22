@@ -18,6 +18,15 @@ const REASONS: Record<string, string> = {
   data_unchanged_during_attempt: 'HoldingsHub data changed during the attempt',
   engine_self_check: 'the accounting self-check did not match',
   held: 'an import is held',
+  // Step 5 (auto mode)
+  recovery_failed: 'an automatic import could not be reconciled afterwards; automatic imports are stopped until it is',
+  data_changed_after_import: 'HoldingsHub data changed straight after an automatic import; it will be reconciled on the next attempt',
+  data_changed_during_recovery: 'HoldingsHub data changed while an automatic import was being reconciled',
+  ledger_changed: 'HoldingsHub data changed between the checks and the import; nothing was imported',
+  automation_state_changed: 'automation was paused or resumed during the attempt; nothing was imported',
+  run_in_progress: 'an earlier automatic attempt was still in progress',
+  recovery_incomplete: 'an automatic import has not finished yet',
+  status_unverified: 'the database could not confirm the outcome; the next attempt checks it',
 };
 
 /** A short phrase for a recorded reason code (unknown codes shown as they are). */
@@ -32,6 +41,11 @@ const OUTCOMES: Record<string, { label: string; tone: 'ok' | 'attention' | 'bloc
   would_pause: { label: 'Would pause', tone: 'attention' },
   would_stop: { label: 'Stopped', tone: 'blocked' },
   retrieval_failed: { label: 'Retrieval failed', tone: 'blocked' },
+  // Step 5 (auto mode)
+  imported: { label: 'Imported', tone: 'ok' },
+  nothing_new: { label: 'No new transactions', tone: 'ok' },
+  paused: { label: 'Paused', tone: 'attention' },
+  stopped: { label: 'Stopped', tone: 'blocked' },
 };
 
 /** The last attempt's outcome as a compact tag. */

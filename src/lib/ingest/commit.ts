@@ -114,9 +114,22 @@ export type ConfirmInput = {
   acceptStatedCoverage?: boolean;
   /** The report's own control figures (e.g. IBKR line accounting and FX control), recorded on the run. Not part of the binding. */
   reconciliation?: Record<string, unknown> | null;
+  /**
+   * Step 5 (§17; migration 20261222090000): required for origin 'automated',
+   * refused otherwise. Checked by ingest_commit under the owner lock: the
+   * automation must not be paused, its latest pause/resume decision must be
+   * the one the caller checked, and the ledger fingerprint of the run's
+   * portfolios must be the one the pre-import reconciliation used.
+   */
+  automationGuard?: AutomationGuard;
   /** Clock, for tests. */
   now?: () => number;
 };
+
+export type AutomationGuard = { decisionHeadId: string | null; ledgerFingerprint: string };
+
+/** The guard's refusals (HH409), recorded on the failed run under these codes. */
+export const GUARD_REFUSALS = ['automation_paused', 'automation_state_changed', 'ledger_changed'] as const;
 
 export type ResumeInput = {
   supabase: SupabaseClient;
@@ -458,6 +471,17 @@ function invalidConfirm(i: ConfirmInput): string | null {
   return null;
 }
 
+/** Step 5: an automated run needs a well-formed guard; a manual run never carries one. */
+function invalidGuard(i: ConfirmInput): string | null {
+  if (i.origin === 'automated') {
+    const g = i.automationGuard;
+    if (!g || !SHA256_RE.test(g.ledgerFingerprint ?? '') || !(g.decisionHeadId === null || UUID_RE.test(g.decisionHeadId ?? ''))) return 'automation guard';
+  } else if (i.automationGuard !== undefined) {
+    return 'automation guard (only an automated run carries one)';
+  }
+  return null;
+}
+
 /**
  * Executes an approved plan. Returns the run's persisted outcome; never throws
  * for database problems (they become the run's failure, or 'unknown').
@@ -471,6 +495,8 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
     return outcome(input.runId, 'refused', 'coverage_not_verified',
       'An automated import needs broker evidence of the reporting period; a stated period or file name is not enough. Nothing was done.');
   }
+  const badGuard = invalidGuard(input);
+  if (badGuard) return outcome(input.runId, 'refused', 'invalid_request', `Invalid ${badGuard}. Nothing was done.`);
   const nowMs = (input.now ?? Date.now)();
   const binding: Binding = {
     userId: input.userId, broker: input.broker, origin: input.origin, portfolioIds: input.portfolioIds,
@@ -566,6 +592,8 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
       p_adoptions: plan.adoptions,
       p_expected_identical: expectedIdenticalCounts(plan.newRows, ctx.portfolios),
       p_run_id: input.runId,
+      // Only automated runs send the guard: every manual call is exactly as before.
+      ...(input.automationGuard ? { p_automation: { decision_head: input.automationGuard.decisionHeadId, ledger_fingerprint: input.automationGuard.ledgerFingerprint } } : {}),
     });
     rpcError = error ?? null;
   } catch (e) {
@@ -585,7 +613,9 @@ export async function confirmIngest(input: ConfirmInput): Promise<RunOutcome> {
 async function recoverAfterCommitError(
   sb: SupabaseClient, userId: string, runId: string, err: { code?: string; message?: string },
 ): Promise<RunOutcome> {
-  const code = err.code || 'no_response';
+  // A guard refusal (only possible for an automated run) is recorded under its own code.
+  const guard = err.code === 'HH409' ? GUARD_REFUSALS.find((g) => (err.message ?? '').includes(`ingest_commit: ${g} `)) : undefined;
+  const code = guard ?? (err.code || 'no_response');
   const message = err.message || 'No reply from the database.';
   try { await markFailedIfStarted(sb, userId, runId, code, message); } catch { /* the read below decides */ }
   let run: RunRecord | null;

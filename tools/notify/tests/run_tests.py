@@ -63,6 +63,7 @@ check("catalogue covers the agreed notification types", {
     "action_new_asset", "action_review", "action_transfer", "retrieval_failed", "access_rejected", "report_refused",
     "reports_not_aligned", "coverage_gap", "reconciliation_mismatch", "new_reconciling_item", "held_run", "job_crashed",
     "no_success_3_days", "weekly_health_ok", "weekly_health_attention", "token_expiring", "daily_success", "test",
+    "attempt_failed", "recovery_failed",
 } <= set(pn.CATALOGUE))
 
 

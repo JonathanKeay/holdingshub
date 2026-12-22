@@ -81,15 +81,15 @@ $$;
 -- ---------------------------------------------------------------- 1. permissions
 do $$ begin
   perform pg_temp.check('anon cannot execute ingest_commit',
-    not has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute'));
+    not has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute'));
   perform pg_temp.check('authenticated cannot execute ingest_commit',
-    not has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute'));
+    not has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute'));
   perform pg_temp.check('service_role can execute ingest_commit',
-    has_function_privilege('service_role', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute'));
+    has_function_privilege('service_role', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute'));
   perform pg_temp.check('ingest_commit is SECURITY INVOKER (no privilege elevation)',
-    not (select prosecdef from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)'::regprocedure));
+    not (select prosecdef from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)'::regprocedure));
   perform pg_temp.check('ingest_commit has a fixed search_path',
-    (select proconfig::text from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)'::regprocedure) like '%search_path=public, pg_temp%');
+    (select proconfig::text from pg_proc where oid = 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)'::regprocedure) like '%search_path=public, pg_temp%');
   perform pg_temp.check('anon/authenticated have no access to import_runs',
     not has_table_privilege('anon', 'public.import_runs', 'select,insert,update,delete')
     and not has_table_privilege('authenticated', 'public.import_runs', 'select,insert,update,delete'));
@@ -260,7 +260,10 @@ insert into public.import_runs (id, user_id, broker, origin, portfolio_ids,
    '{00000000-0000-0000-0000-00000b2000a2}', '2026-12-01', '2026-12-16', '2026-12-16', 'user_stated', 'fp'),
   ('00000000-0000-0000-0000-00000b2000e2', '00000000-0000-0000-0000-00000b200002', 'IBKR', 'manual',
    '{00000000-0000-0000-0000-00000b2000a2}', '2026-12-01', '2026-12-16', '2026-12-16', 'user_stated', 'fp'),
-  ('00000000-0000-0000-0000-00000b2000e3', '00000000-0000-0000-0000-00000b200001', 'T212', 'automated',
+  -- (Step 5: was 'automated'; an automated run now commits only with the
+  -- automation guard, checked in automation-commit-guard.check.sql. This
+  -- check is about the nothing_new status, so it uses a manual run.)
+  ('00000000-0000-0000-0000-00000b2000e3', '00000000-0000-0000-0000-00000b200001', 'T212', 'manual',
    '{}', '2026-12-01', '2026-12-16', '2026-12-16', 'broker_request', 'fp');
 select pg_temp.expect_rejected('commit against another user''s run',
   format($s$select * from public.ingest_commit('00000000-0000-0000-0000-00000b200001', %L::jsonb, '[]'::jsonb, null, '00000000-0000-0000-0000-00000b2000e2')$s$,

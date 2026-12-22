@@ -1,4 +1,7 @@
-# IBKR automation — observe mode (DEV)
+# IBKR automation — observe mode and auto mode (DEV)
+
+Auto mode (Step 5) is described at the end. It is not scheduled and is not enabled in the
+configuration.
 
 Broker ingestion step 4, Step 3 (`docs/BROKER-INGESTION-DESIGN.md` §17). **Observe mode makes no database
 change.** It retrieves (or replays) the HoldingsHub Export v2 and HoldingsHub Control reports, runs the
@@ -33,3 +36,28 @@ npx tsx tools/ibkr-automation/observe.ts --v2 FILE --control FILE          # rep
   after, and the complete projected reconciliation.
 - **Exit codes**: 0 observe passed; 3 would pause; 4 would stop (including failed retrieval);
   2 the tool refused to run.
+
+## Auto mode (Step 5, DEV)
+
+```
+npx tsx tools/ibkr-automation/run.ts --auto [--config FILE] [--state-dir DIR] [--final-attempt] [--dry-notify]
+```
+
+- **Enabled only deliberately**: needs `--auto` **and** `"autoConfirm": true` in the configuration file
+  (absent = refused). Optional `"dailySuccess": true` sends a daily success message (supervision period).
+- **One attempt at a time**: an exclusive kernel lock on `<stateDir>/job.lock`, released when the
+  process ends (also on a crash). A second attempt exits with code 5.
+- **Order**: preflight (finish and reconcile every automated import that has no binding
+  reconciliation yet; then the skip rule) → retrieval of both reports → the observe checks → the
+  in-flight run id written to `<stateDir>/auto-state.json` → the normal confirm with the database
+  guard (pause and data checked under the owner lock) → the binding reconciliation of the stored data.
+- **Writes**: the run records in the database (import, binding, failed attempts, job pauses); one
+  record per attempt in `<stateDir>/auto/`; one line per attempt in `<stateDir>/auto-log.jsonl`; the
+  status record and latest retrieved report for the import page. No full account number is written.
+- **Notifications** (`tools/notify/pushover_notify.py`): owner-needed conditions at once; retryable
+  failures only with `--final-attempt`; at most one message per event per UK day. `--dry-notify`
+  prints instead of sending.
+- **Exit codes**: 0 imported / nothing new / skipped; 3 paused; 4 stopped (including failed retrieval
+  or an import awaiting recovery); 5 another attempt holds the lock; 2 refused.
+- Shared helpers are in `common.ts` (moved unchanged from `observe.ts`).
+

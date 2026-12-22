@@ -23,7 +23,6 @@
 // round to the engine's figure.
 
 import type { SupabaseClient } from '@supabase/supabase-js';
-import { createHash } from 'node:crypto';
 import { getPortfoliosWithHoldingsAndCash } from '@/lib/queries';
 import { applyCashTxn, newCashMap, type AssetMeta as SeriesAssetMeta, type Txn as SeriesTxn } from '@/lib/portfolio-series-cash';
 import { buildCommitRows } from '@/lib/ingest/commit';
@@ -201,6 +200,19 @@ export async function liveEngineFigures(sb: SupabaseClient, portfolioIds: string
   return engineFigures(await getPortfoliosWithHoldingsAndCash(sb, { asOf }), [...new Set(portfolioIds)].sort());
 }
 
+/**
+ * JSON with object keys in sorted order at every level (list order kept). Step 5:
+ * figures stored in the database (jsonb) come back with their keys reordered,
+ * so the comparison must not depend on key order; every value still compares exactly.
+ */
+function stableJson(v: unknown): string {
+  if (Array.isArray(v)) return `[${v.map(stableJson).join(',')}]`;
+  if (v && typeof v === 'object') {
+    return `{${Object.keys(v as object).sort().map((k) => `${JSON.stringify(k)}:${stableJson((v as Record<string, unknown>)[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(v) ?? 'undefined';
+}
+
 /** Differences between two sets of figures (engine fields, and the unrounded cash when both have it). Empty = exactly equal. */
 export function compareFigures(a: Record<string, Partial<PortfolioFigures>>, b: Record<string, Partial<PortfolioFigures>>): string[] {
   const diffs: string[] = [];
@@ -208,9 +220,9 @@ export function compareFigures(a: Record<string, Partial<PortfolioFigures>>, b: 
   for (const id of ids) {
     const x = a[id]; const y = b[id];
     if (!x || !y) { diffs.push(`${id}: present on one side only`); continue; }
-    if (JSON.stringify(x.engineCash) !== JSON.stringify(y.engineCash)) diffs.push(`${id}: cash ${JSON.stringify(x.engineCash)} vs ${JSON.stringify(y.engineCash)}`);
-    if (JSON.stringify(x.holdings) !== JSON.stringify(y.holdings)) diffs.push(`${id}: holdings differ`);
-    if (x.exactCash && y.exactCash && JSON.stringify(x.exactCash) !== JSON.stringify(y.exactCash)) {
+    if (stableJson(x.engineCash) !== stableJson(y.engineCash)) diffs.push(`${id}: cash ${JSON.stringify(x.engineCash)} vs ${JSON.stringify(y.engineCash)}`);
+    if (stableJson(x.holdings) !== stableJson(y.holdings)) diffs.push(`${id}: holdings differ`);
+    if (x.exactCash && y.exactCash && stableJson(x.exactCash) !== stableJson(y.exactCash)) {
       diffs.push(`${id}: unrounded cash ${JSON.stringify(x.exactCash)} vs ${JSON.stringify(y.exactCash)}`);
     }
   }
@@ -233,37 +245,34 @@ export async function projectFigures(sb: SupabaseClient, portfolioIds: string[],
   return { snapshot, current, projected, selfCheck: { ok: differences.length === 0, differences } };
 }
 
-// ---------------------------------------------------------------- data fingerprint (§17 skip rule; observe runs)
+// ---------------------------------------------------------------- data fingerprint (§17 skip rule; observe runs; Step 5 guard)
 
-/** JSON with object keys sorted at every level: the same rows always give the same text. */
-function canonical(v: unknown): string {
-  if (v === null || typeof v !== 'object') return JSON.stringify(v ?? null);
-  if (Array.isArray(v)) return `[${v.map(canonical).join(',')}]`;
-  const o = v as Record<string, unknown>;
-  return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonical(o[k])}`).join(',')}}`;
-}
+export type LedgerFingerprint = {
+  sha256: string; version: number;
+  portfolios: number; transactions: number; transfers: number; assets: number; aliases: number;
+};
 
 /**
- * SHA-256 of every transaction row of the given portfolios and every transfer
- * row linked to one of those transactions (all columns, as stored), read
- * through `sb` (pass a read-only client). Any insert, edit or delete of such a
- * row changes it. Fails closed.
+ * The ledger fingerprint of the given portfolios of `userId`: the database
+ * function ledger_fingerprint (migration 20261222090000), the SAME definition
+ * ingest_commit checks under the owner lock for an automated import. SHA-256
+ * of every accounting input for those portfolios: the owner's given and
+ * broker-linked portfolio rows, their transactions, linked transfers, every
+ * asset (accounting columns, including price_multiplier) and every alias.
+ * Any insert, edit or delete of such a row changes it. Read-only; the
+ * read-only client allows this one function. Every portfolio must belong to
+ * the user (the function refuses otherwise). Fails closed.
  */
-export async function dataFingerprint(sb: SupabaseClient, portfolioIds: string[], pageSize = 1000): Promise<{ sha256: string; transactions: number; transfers: number }> {
+export async function dataFingerprint(sb: SupabaseClient, userId: string, portfolioIds: string[]): Promise<LedgerFingerprint> {
   const ids = [...new Set(portfolioIds)].sort();
   if (ids.length === 0) throw new LedgerError('no_portfolios', 'No portfolios to fingerprint.');
-  const transactions: Row[] = [];
-  for (let from = 0; ; from += pageSize) {
-    const r = await sb.from('transactions').select('*').in('portfolio_id', ids).order('id').range(from, from + pageSize - 1);
-    if (r.error || !r.data) throw new LedgerError('read_failed', 'The transactions could not be read.');
-    transactions.push(...r.data);
-    if (r.data.length < pageSize) break;
+  const { data, error } = await sb.rpc('ledger_fingerprint', { p_user_id: userId, p_portfolio_ids: ids });
+  const d = data as Record<string, unknown> | null;
+  if (error || !d || typeof d.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(d.sha256) || d.version !== 1) {
+    throw new LedgerError('read_failed', `The ledger fingerprint could not be read${error?.message ? ` (${error.message})` : ''}.`);
   }
-  const t = await sb.from('transfers').select('*');
-  if (t.error || !t.data) throw new LedgerError('read_failed', 'The transfers could not be read.');
-  const txIds = new Set(transactions.map((x) => x.id));
-  const transfers = (t.data as Row[]).filter((x) => txIds.has(x.out_transaction_id) || txIds.has(x.in_transaction_id));
-  const byId = (a: Row, b: Row) => (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0);
-  const text = canonical({ portfolios: ids, transactions: [...transactions].sort(byId), transfers: [...transfers].sort(byId) });
-  return { sha256: createHash('sha256').update(text).digest('hex'), transactions: transactions.length, transfers: transfers.length };
+  const n = (k: string) => (typeof d[k] === 'number' ? (d[k] as number) : Number.NaN);
+  const out = { sha256: d.sha256, version: 1, portfolios: n('portfolios'), transactions: n('transactions'), transfers: n('transfers'), assets: n('assets'), aliases: n('aliases') };
+  if (Object.values(out).some((v) => typeof v === 'number' && !Number.isInteger(v))) throw new LedgerError('read_failed', 'The ledger fingerprint is malformed.');
+  return out;
 }

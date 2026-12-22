@@ -190,7 +190,7 @@ async function main() {
     wipe(P1);
 
     const sig = sql(`select string_agg(pg_get_function_identity_arguments(oid), ' / ') from pg_proc where proname = 'ingest_commit' and pronamespace = 'public'::regnamespace`);
-    const priv = sql(`select has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute')::text || has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute')::text || has_function_privilege('service_role', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute')::text`);
+    const priv = sql(`select has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute')::text || has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute')::text || has_function_privilege('service_role', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute')::text`);
     {
       // Through the API: a deliberate stale refusal must come back at once, as HH409.
       sql(`insert into public.transactions (portfolio_id, asset_id, type, date, quantity, price, fee, cash_value, cash_ccy, notes)
@@ -203,8 +203,9 @@ async function main() {
         error?.code === 'HH409' && /stale_plan/.test(error?.message ?? '') && ms < 2000 && count(P1) === 1, `${ms}ms ${JSON.stringify(error)}`);
       wipe(P1);
     }
-    check('A6 exactly one ingest_commit (the 6-parameter one); executable by the service role only',
-      sig === 'p_user_id uuid, p_rows jsonb, p_adoptions jsonb, p_expected_identical jsonb, p_run_id uuid, p_expected_id_matches jsonb' && priv === 'falsefalsetrue', `${sig} ${priv}`);
+    // Step 5 (migration 20261222090000): the 7th parameter is the automation guard (required for, and only for, automated runs).
+    check('A6 exactly one ingest_commit (the 7-parameter one); executable by the service role only',
+      sig === 'p_user_id uuid, p_rows jsonb, p_adoptions jsonb, p_expected_identical jsonb, p_run_id uuid, p_expected_id_matches jsonb, p_automation jsonb' && priv === 'falsefalsetrue', `${sig} ${priv}`);
   }
 
   // ---- B. the CSV import through ingest_commit

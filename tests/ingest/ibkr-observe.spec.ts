@@ -61,7 +61,8 @@ const run = (over: Record<string, unknown> = {}) => observeIbkr({
 
 async function commitInMemory() {
   const p: any = await planIbkrReportReadOnly({ supabase: db.client(), userId: U, now: NOW, bytes: v2Report() });
-  return confirmIngest({ supabase: db.client(), userId: U, runId: randomUUID(), approvedFingerprint: p.plan.fingerprint, origin: 'automated', broker: 'IBKR',
+  // Step 5: an automated run commits only with the automation guard, so the rows are put in place by a manual import.
+  return confirmIngest({ supabase: db.client(), userId: U, runId: randomUUID(), approvedFingerprint: p.plan.fingerprint, origin: 'manual', broker: 'IBKR',
     coverage: { from: p.period.from, to: p.period.to, completeThrough: p.period.to }, coverageSource: 'report_metadata',
     portfolioIds: p.portfolios.map((x: any) => x.id), rows: p.rows, report: { sha256: 'a'.repeat(64), filename: 't', path: 'mem' }, now: () => NOW.getTime() });
 }
@@ -185,15 +186,13 @@ describe('observe run: deliberately unsuccessful', () => {
     expect(r.proposedOutcome).toMatchObject({ code: 'would_stop', reasons: ['needs_assets'] });
   });
   it('a change to HoldingsHub data during the attempt stops it, even when everything else passes', async () => {
+    // Step 5: the fingerprint is the database function ledger_fingerprint; the data changes right after the first one.
     const base = db.client();
     let n = 0;
-    const racing = { ...base, from: (t: string) => {
-      const q = base.from(t);
-      if (t !== 'transfers') return q;
-      return new Proxy(q, { get(o, k) {
-        if (k === 'select') return (...a: unknown[]) => { if (a[0] === '*' && ++n === 1) db.t.transactions[0] = { ...db.t.transactions[0], notes: 'edited elsewhere' }; return o.select(...a); };
-        const v = Reflect.get(o, k); return typeof v === 'function' ? v.bind(o) : v;
-      } });
+    const racing = { ...base, rpc: async (name: string, a: unknown) => {
+      const res = await base.rpc(name, a);
+      if (name === 'ledger_fingerprint' && ++n === 1) db.t.transactions[0] = { ...db.t.transactions[0], notes: 'edited elsewhere' };
+      return res;
     } };
     const r = await run({ supabase: racing });
     expect(r.dataFingerprint.unchanged).toBe(false);
@@ -202,15 +201,8 @@ describe('observe run: deliberately unsuccessful', () => {
   it('a failure after the projection passed (the second fingerprint) is still a stop', async () => {
     const base = db.client();
     let n = 0;
-    const failing = { ...base, from: (t: string) => {
-      const q = base.from(t);
-      if (t !== 'transfers') return q;
-      return new Proxy(q, { get(o, k) {
-        if (k === 'select') return (...a: unknown[]) => (a[0] === '*' && ++n === 2
-          ? { then: (res: any) => res({ data: null, error: { message: 'down' } }) } : o.select(...a));
-        const v = Reflect.get(o, k); return typeof v === 'function' ? v.bind(o) : v;
-      } });
-    } };
+    const failing = { ...base, rpc: async (name: string, a: unknown) => (name === 'ledger_fingerprint' && ++n === 2
+      ? { data: null, error: { message: 'down' } } : base.rpc(name, a)) };
     const r = await run({ supabase: failing });
     expect(r.reconciliation!.status).toBe('ok'); // the projection itself passed
     expect(r.proposedOutcome).toMatchObject({ code: 'would_stop', reasons: ['attempt_error'] });
@@ -293,15 +285,16 @@ describe('helpers', () => {
     expect(proposeOutcome(g3, item)).toMatchObject({ code: 'would_stop', reasons: ['no_held_run', 'new_reconciling_item'] });
   });
   it('the data fingerprint covers transactions and their transfers, in any read order', async () => {
-    const a = await dataFingerprint(db.client(), [PISA, PTRD]);
+    // Step 5: computed by the database function ledger_fingerprint (emulated by the fake; the real one is checked in tests/db).
+    const a = await dataFingerprint(db.client(), U, [PISA, PTRD]);
     db.t.transactions.reverse();
-    expect((await dataFingerprint(db.client(), [PTRD, PISA])).sha256).toBe(a.sha256);
+    expect((await dataFingerprint(db.client(), U, [PTRD, PISA])).sha256).toBe(a.sha256);
     db.t.transfers.push({ id: randomUUID(), status: 'matched', out_transaction_id: db.t.transactions[0].id, in_transaction_id: null });
-    const b = await dataFingerprint(db.client(), [PISA, PTRD]);
+    const b = await dataFingerprint(db.client(), U, [PISA, PTRD]);
     expect(b).toMatchObject({ transfers: 1 });
     expect(b.sha256).not.toBe(a.sha256);
     db.t.transfers.push({ id: randomUUID(), status: 'matched', out_transaction_id: 'elsewhere', in_transaction_id: null });
-    expect((await dataFingerprint(db.client(), [PISA, PTRD])).sha256).toBe(b.sha256); // unrelated transfer ignored
+    expect((await dataFingerprint(db.client(), U, [PISA, PTRD])).sha256).toBe(b.sha256); // unrelated transfer ignored
   });
 });
 

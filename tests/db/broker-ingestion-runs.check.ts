@@ -347,7 +347,7 @@ async function main() {
     const outside = await session('b3b-11b', `select count(*) from public.ingest_commit('${U}', '[{"portfolio_id":"${P2}","asset_id":"${CASH}","type":"DIV","date":"2026-03-20","quantity":0,"price":0,"fee":0,"cash_value":1,"cash_ccy":"GBP","created_at":"2026-12-16T12:00:00.000Z","source_key":"R11"}]'::jsonb, '[]'::jsonb, null, '${id2}');`);
     check('11 ingest_commit refuses rows outside the run\'s portfolios; nothing written',
       outside.includes('does not cover every portfolio') && count(P2, `and source_key = 'R11'`) === 0 && runStatus(id2) === 'started', outside);
-    const anon = sql(`select has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute')::text || has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb)', 'execute')::text`);
+    const anon = sql(`select has_function_privilege('authenticated', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute')::text || has_function_privilege('anon', 'public.ingest_commit(uuid,jsonb,jsonb,jsonb,uuid,jsonb,jsonb)', 'execute')::text`);
     check('11 ingest_commit still not executable by browser roles', anon === 'falsefalse');
   }
 }

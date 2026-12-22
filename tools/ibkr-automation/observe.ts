@@ -37,123 +37,12 @@
 // retrieval); 2 the tool refused to run (configuration, folders, DEV check).
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- a command-line tool reading JSON configuration, fetcher results and its own records */
-import { readFileSync, lstatSync, openSync, writeSync, closeSync, fsyncSync, mkdirSync, chmodSync, constants as fsc, existsSync } from 'node:fs';
-import { createHash, randomUUID } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
-import os from 'node:os';
+import { readFileSync, mkdirSync, existsSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const HERE = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(HERE, '../..');
-const FETCHER = path.join(REPO, 'tools/broker-retrieval/ibkr_flex_fetch.py');
-const DEV_HOSTS = new Set(['127.0.0.1', 'localhost', '172.16.20.223']);
-const DEFAULT_CONFIG = path.join(os.homedir(), '.config/holdingshub-dev/ibkr-automation.json');
-const FETCH_TIMEOUT_MS = 15 * 60 * 1000;
-
-const EXIT = { passed: 0, refused: 2, pause: 3, stop: 4 } as const;
-
-function arg(name: string): string | undefined {
-  const i = process.argv.indexOf(`--${name}`);
-  return i > 0 ? process.argv[i + 1] : undefined;
-}
-function refuse(msg: string): never { console.error(`REFUSED: ${msg}`); process.exit(EXIT.refused); }
-
-/** A real folder (not a link) owned by us and closed to everyone else. */
-function ownerOnlyDir(dir: string, what: string): void {
-  if (!path.isAbsolute(dir)) refuse(`${what} must be an absolute path.`);
-  let st;
-  try { st = lstatSync(dir); } catch { refuse(`${what} ${dir} does not exist (create it with permissions 700).`); }
-  if (!st.isDirectory() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0) {
-    refuse(`${what} ${dir} must be a real folder owned by you with permissions 700.`);
-  }
-}
-function ownerOnlyFile(file: string, what: string): string {
-  let st;
-  try { st = lstatSync(file); } catch { refuse(`${what} ${file} does not exist.`); }
-  if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0) {
-    refuse(`${what} ${file} must be a plain file owned by you with permissions 600.`);
-  }
-  return readFileSync(file, 'utf8');
-}
-
-type Config = { ownerUserId: string; portfolios: { id: string; importName: string }[]; stateDir: string };
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-
-function loadConfig(file: string): Config {
-  let c: any;
-  try { c = JSON.parse(ownerOnlyFile(file, 'The configuration file')); } catch (e) { refuse(`the configuration file is not valid JSON (${(e as Error).message}).`); }
-  if (!c || typeof c !== 'object' || !UUID_RE.test(String(c.ownerUserId ?? ''))) refuse('the configuration needs ownerUserId (a user id).');
-  if (!Array.isArray(c.portfolios) || c.portfolios.length === 0
-    || !c.portfolios.every((p: any) => p && UUID_RE.test(String(p.id ?? '')) && typeof p.importName === 'string' && p.importName.trim())) {
-    refuse('the configuration needs portfolios: [{ id, importName }, ...].');
-  }
-  if (typeof c.stateDir !== 'string') refuse('the configuration needs stateDir (an absolute owner-only folder).');
-  return { ownerUserId: c.ownerUserId, portfolios: c.portfolios.map((p: any) => ({ id: p.id, importName: p.importName })), stateDir: c.stateDir };
-}
-
-function devEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const line of readFileSync(path.join(REPO, '.env.local'), 'utf8').split(/\r?\n/)) {
-    const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
-    if (m) env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
-  }
-  const url = env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL;
-  if (!url || !env.SUPABASE_SERVICE_ROLE_KEY) refuse('.env.local has no SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY.');
-  let host = '';
-  try { host = new URL(url).hostname; } catch { refuse('the database URL in .env.local is not a URL.'); }
-  if (!DEV_HOSTS.has(host)) refuse('the database in .env.local is not the local DEV stack.');
-  return { url, key: env.SUPABASE_SERVICE_ROLE_KEY, store: env.HOLDINGSHUB_REPORT_STORE ?? '' };
-}
-
-const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
-
-/** Exclusive create, fsync, then read-only. Never overwrites. */
-function writeOnce(file: string, text: string): void {
-  const fd = openSync(file, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_EXCL | fsc.O_NOFOLLOW, 0o600);
-  try { writeSync(fd, text); fsyncSync(fd); } finally { closeSync(fd); }
-  chmodSync(file, 0o400);
-}
-function appendLine(file: string, line: string): void {
-  if (existsSync(file)) {
-    const st = lstatSync(file);
-    if (!st.isFile() || st.isSymbolicLink() || st.uid !== process.getuid!() || (st.mode & 0o077) !== 0) refuse(`the observe log ${file} must be a plain owner-only file.`);
-  }
-  const fd = openSync(file, fsc.O_WRONLY | fsc.O_CREAT | fsc.O_APPEND | fsc.O_NOFOLLOW, 0o600);
-  try { writeSync(fd, line + '\n'); fsyncSync(fd); } finally { closeSync(fd); }
-}
-
-type FetchResult =
-  | { ok: true; path: string; sha256: string; requested_utc: string; received_utc: string }
-  | { ok: false; kind: string; code: string; message: string };
-
-/** The accepted fetcher, one role. Its last stdout line is a JSON result (no secrets, no report content). */
-function fetchRole(role: 'v2' | 'control'): FetchResult {
-  const r = spawnSync('python3', ['-I', FETCHER, '--role', role, '--json'], { encoding: 'utf8', timeout: FETCH_TIMEOUT_MS });
-  const last = (r.stdout ?? '').trim().split('\n').pop() ?? '';
-  try {
-    const j = JSON.parse(last);
-    if (j && typeof j === 'object' && typeof j.ok === 'boolean') return j;
-  } catch { /* fall through */ }
-  return { ok: false, kind: r.status === 75 ? 'temporary' : 'permanent', code: r.error ? 'fetch_not_run' : 'fetch_no_result',
-    message: r.error ? String(r.error.message) : `The fetcher gave no result (exit ${r.status}).` };
-}
-
-function previousObserve(logFile: string): any | null {
-  if (!existsSync(logFile)) return null;
-  const lines = readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const j = JSON.parse(lines[i]);
-      if (j && j.residuals && Object.keys(j.residuals).length > 0) {
-        return { attemptId: j.attemptId, finishedAtUtc: j.finishedAtUtc, reconciliationDate: j.reconciliationDate ?? null, residuals: j.residuals };
-      }
-    } catch { /* a damaged line is skipped */ }
-  }
-  return null;
-}
-
-const stamp = (d: Date) => d.toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z');
+import {
+  EXIT, DEFAULT_CONFIG, arg, refuse, ownerOnlyDir, loadConfig, devEnv, sha256, writeOnce, appendLine, fetchRole, previousObserve, stamp,
+} from './common';
 
 async function main() {
   const v2File = arg('v2'); const controlFile = arg('control');

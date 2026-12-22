@@ -201,6 +201,10 @@ describe('overview: owner only, exceptions only when relevant', () => {
     expect(attemptFailureToReport({ ...failed, finalOfDay: true }, NOW)).toBe(true);
     expect(attemptFailureToReport(failed, new Date(NOW.getTime() + 86_400_000))).toBe(true);
     expect(attemptFailureToReport({ ...failed, finalOfDay: true, reasons: ['automation_not_paused'] }, NOW)).toBe(false);
+    // Step 5: a condition that needs the owner is reported at once (not only after the final attempt).
+    expect(attemptFailureToReport({ ...failed, reportNow: true }, NOW)).toBe(true);
+    expect(attemptFailureToReport({ ...failed, outcome: 'imported', reportNow: true }, NOW)).toBe(false);
+    expect(attemptFailureToReport({ ...failed, outcome: 'nothing_new' }, NOW)).toBe(false);
     expect(attemptFailureToReport({ ...a, finalOfDay: true }, NOW)).toBe(false);
   });
   it('overdue applies in auto mode only, from binding reconciliations on automated runs', async () => {
@@ -379,6 +383,11 @@ describe('status record', () => {
   it('round-trips and refuses invalid content', async () => {
     expect(await readAutomationStatus({ root })).toEqual(status());
     await expect(writeAutomationStatus({ ...status(), ownerUserId: 'nope' } as AutomationStatus, { root })).rejects.toThrow(/Invalid/);
+    // Step 5: auto mode and the optional "report now" flag round-trip; a non-boolean flag is refused.
+    const auto = status({ mode: 'auto', lastAttempt: { ...status().lastAttempt, outcome: 'stopped', reasons: ['recovery_failed'], reportNow: true } });
+    await writeAutomationStatus(auto, { root });
+    expect(await readAutomationStatus({ root })).toEqual(auto);
+    await expect(writeAutomationStatus(status({ lastAttempt: { ...status().lastAttempt, reportNow: 'yes' as unknown as boolean } }), { root })).rejects.toThrow();
     await expect(writeAutomationStatus(status({ reports: { v2Sha256: 'a'.repeat(64), controlSha256: controlSha, receivedAtUtc: NOW.toISOString() } }), { root })).rejects.toThrow();
   });
 });

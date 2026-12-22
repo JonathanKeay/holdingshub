@@ -32,7 +32,7 @@ import { createHash } from 'node:crypto';
 import { readOnlyClient } from '@/lib/ingest/ibkrImport';
 import { readPauseState, readApprovedItems, type PauseState } from '@/lib/ingest/automationDecisions';
 import { projectedIbkrReconciliation, type IbkrReconOutcome } from '@/lib/ingest/ibkrReconciliation';
-import { dataFingerprint } from '@/lib/ingest/ledgerProjection';
+import { dataFingerprint, type LedgerFigures } from '@/lib/ingest/ledgerProjection';
 import { ibkrLocalTimeToInstant } from '@/lib/ingest/adapters/ibkrTime';
 import {
   IBKR_RECONCILIATION_START, IBKR_APPROVED_ITEMS, withAppApprovals, parseAppApprovedItem,
@@ -359,7 +359,9 @@ export async function observeIbkr(args: {
   appApprovals?: { approvedAt: string; item: AppApprovedItem }[];
   /** Step 4: approvals under evaluation (an approval check before it is recorded). Never recorded by this module. */
   evaluateApprovals?: AppApprovedItem[];
-}): Promise<ObserveRecord> {
+  /** Step 5: return the projected figures (for the automatic stage's binding comparison). Not written by observe mode. */
+  includeFigures?: boolean;
+}): Promise<ObserveRecord & { figures?: LedgerFigures }> {
   const start = args.start ?? IBKR_RECONCILIATION_START;
   const ro = readOnlyClient(args.supabase);
   const ids = args.scope.portfolios.map((p) => p.id);
@@ -405,14 +407,14 @@ export async function observeIbkr(args: {
       const held = await ro.from('import_runs').select('id').eq('user_id', args.scope.ownerUserId).eq('status', 'held').overlaps('portfolio_ids', ids);
       if (held.error || !held.data) throw new Error('the import runs could not be read');
       heldRuns = held.data.length;
-      const before = await dataFingerprint(ro, ids);
+      const before = await dataFingerprint(ro, args.scope.ownerUserId, ids);
       record.dataFingerprint = { ...record.dataFingerprint, before: before.sha256, transactions: before.transactions, transfers: before.transfers };
       const anchor = { date: start.date, source: start.source, balances: Object.fromEntries(args.scope.portfolios.map((p) => [p.id, start.balances[p.importName]])) };
       recon = await projectedIbkrReconciliation({
         supabase: args.supabase, userId: args.scope.ownerUserId, now: args.now,
         v2Bytes: args.v2.bytes, controlBytes: args.control.bytes, anchor, approved,
       });
-      const after = await dataFingerprint(ro, ids);
+      const after = await dataFingerprint(ro, args.scope.ownerUserId, ids);
       unchanged = after.sha256 === before.sha256;
       record.dataFingerprint = { before: before.sha256, after: after.sha256, unchanged, transactions: after.transactions, transfers: after.transfers };
       // The library plans every IBKR-linked portfolio of the owner: it must be exactly the configured set.
@@ -457,5 +459,6 @@ export async function observeIbkr(args: {
     });
   }
   record.finishedAtUtc = new Date().toISOString();
-  return maskAccountNumbers(record);
+  const masked = maskAccountNumbers(record);
+  return args.includeFigures && recon?.figures ? Object.assign(masked, { figures: recon.figures }) : masked;
 }

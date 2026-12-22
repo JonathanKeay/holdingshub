@@ -63,7 +63,7 @@ import { indexPortfoliosByName, effectiveImportName } from '@/lib/portfolioNameM
 import type { ImportAsset, ImportAssetAlias } from '@/lib/assetResolution';
 import { addDays, isIsoDate, type Coverage, type IngestPlan, type PlanInput, type ReportRow } from '@/lib/ingest/plan';
 import { planWithAcknowledgements, differingFields, type StoredAcknowledgement } from '@/lib/ingest/ackBinding';
-import { loadPlanContext, confirmIngest, IngestError, type RunOutcome } from '@/lib/ingest/commit';
+import { loadPlanContext, confirmIngest, IngestError, type RunOutcome, type AutomationGuard } from '@/lib/ingest/commit';
 import { readStoredReport, reportStoreRoot, type StoreOptions } from '@/lib/ingest/reportStore';
 import path from 'node:path';
 import { recordAcknowledgements, type AcknowledgementItem, type AcknowledgementResult } from '@/lib/ingest/acknowledge';
@@ -526,6 +526,40 @@ export async function confirmIbkrImport(args: Common & {
 }
 
 /**
+ * Step 5 (§17 step 8): the AUTOMATED confirm. The same stored report, the
+ * same preparation (through the read-only client: preparation never writes)
+ * and the same confirmIngest as the manual confirm, with origin 'automated',
+ * broker-evidenced coverage only (no stated-coverage reliance, no
+ * confirmations), the plan fingerprint the pre-import reconciliation used,
+ * the automation guard (checked by ingest_commit under the owner lock) and
+ * the attempt's own clock (so the committed rows equal the projected rows,
+ * created_at included). Nothing else differs from a manual confirm.
+ */
+export async function confirmIbkrAutomated(args: {
+  supabase: SupabaseClient; userId: string; now: Date; runId: string; reportSha256: string; approvedFingerprint: string;
+  guard: AutomationGuard; automation: Record<string, unknown>; store?: StoreOptions;
+}): Promise<RunOutcome & { stop?: Stop }> {
+  const stored = await storedReport(args.reportSha256, args.store);
+  if ('code' in stored) return { runId: args.runId, status: 'refused', code: stored.code, message: `${stored.message} Nothing was done.`, stop: stored };
+  const p = await prepare(readOnlyClient(args.supabase), args.userId, stored.bytes, { now: args.now });
+  if (p.status !== 'planned') {
+    const stop: Stop = p.status === 'stopped' ? p.stop : { code: 'needs_assets', message: 'The report has tickers that are not assets yet.' };
+    return { runId: args.runId, status: 'refused', code: stop.code, message: `${stop.message} Nothing was done.`, stop };
+  }
+  if (p.acceptStatedCoverage) {
+    return { runId: args.runId, status: 'refused', code: 'coverage_not_verified', message: 'An automated import never relies on stated coverage. Nothing was done.' };
+  }
+  return confirmIngest({
+    supabase: args.supabase, userId: args.userId, runId: args.runId, approvedFingerprint: args.approvedFingerprint,
+    origin: 'automated', broker: 'IBKR', coverage: p.coverage, coverageSource: 'report_metadata',
+    portfolioIds: p.portfolios.map((x) => x.id), rows: p.rows,
+    report: { sha256: args.reportSha256, filename: null, path: stored.path },
+    reconciliation: { period: p.period, coverage: p.coverageRecord, controls: p.controls, automation: args.automation },
+    automationGuard: args.guard, now: () => args.now.getTime(),
+  });
+}
+
+/**
  * Records "handled" acknowledgements for open review items of an approved
  * preview (see acknowledge.ts). The report is re-read and re-planned first.
  */
@@ -573,10 +607,14 @@ export async function createIbkrAssets(args: Common & {
 
 const WRITE_METHODS = new Set(['insert', 'update', 'upsert', 'delete']);
 
+/** The only database function the read-only client may call (read-only, STABLE; migration 20261222090000). */
+export const READ_ONLY_FUNCTION = 'ledger_fingerprint';
+
 /**
  * A client that can only read: every write method of a table and every
- * database function call throws before anything reaches the database. Reads
- * (`select` and its filters) pass through unchanged.
+ * database function call except ledger_fingerprint (read-only) throws before
+ * anything reaches the database. Reads (`select` and its filters) pass
+ * through unchanged.
  */
 export function readOnlyClient(sb: SupabaseClient): SupabaseClient {
   return {
@@ -592,7 +630,12 @@ export function readOnlyClient(sb: SupabaseClient): SupabaseClient {
         },
       });
     },
-    rpc: () => { throw new IngestError('read_only', 'Dry run: database functions are not allowed.'); },
+    // Step 5: the one read-only database function (STABLE; reads only), so the
+    // read-only paths use the same ledger fingerprint as the commit guard.
+    rpc: (fn: string, args?: Record<string, unknown>) => {
+      if (fn === READ_ONLY_FUNCTION) return sb.rpc(fn, args);
+      throw new IngestError('read_only', 'Dry run: database functions are not allowed.');
+    },
   } as unknown as SupabaseClient;
 }
 

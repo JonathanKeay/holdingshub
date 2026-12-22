@@ -149,11 +149,11 @@ export type Overview = {
 const SUCCESS_OUTCOMES = new Set(['would_import', 'would_record_nothing_new', 'imported', 'nothing_new']);
 const SEPARATELY_SHOWN = new Set(['automation_not_paused', 'no_held_run']);
 
-/** Whether the latest attempt is a failure to report: not a success, not only blocked by a pause or held run, and the day's attempts are over. */
+/** Whether the latest attempt is a failure to report: not a success, not only blocked by a pause or held run, and the day's attempts are over (or it needs the owner now: Step 5). */
 export function attemptFailureToReport(a: AutomationStatus['lastAttempt'], now: Date): boolean {
   if (SUCCESS_OUTCOMES.has(a.outcome)) return false;
   if (a.reasons.length > 0 && a.reasons.every((r) => SEPARATELY_SHOWN.has(r))) return false;
-  return a.finalOfDay || ukDate(new Date(a.finishedAtUtc)) < ukDate(now);
+  return a.finalOfDay || a.reportNow === true || ukDate(new Date(a.finishedAtUtc)) < ukDate(now);
 }
 
 const pauseView = (d: Decision): PauseView => ({ id: d.id, actor: d.actor, reasonCode: d.reason_code, note: d.note, at: d.created_at, details: d.details ?? {} });
