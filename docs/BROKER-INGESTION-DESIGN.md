@@ -1433,3 +1433,23 @@ No wider application redesign. Step 4's functional design (pause handling, held-
   2. Approve the deployment and its window.
 
   Recorded separately (not in scope): keys for IBKR rows before 23-12-2025 (Desirable); the DEV-only HITI/XOS split corrections; production's four functions stored with Windows line endings (cosmetic).
+
+**Owner approvals (23-12-2026).**
+- *Rehearsal results accepted; the production deployment kit is considered ready.*
+- *Pre-C15 correction APPROVED for production*, as part of the deployment, using exactly the rehearsed guarded scripts (sha256 `1e05d485…` for the correction, `3265d7c0…` for the setup).
+  - It changes 142 IBKR rows from 0 to blank: 134 FX rates (`cash_fx_to_portfolio`: 88 ISA FXM, 45 TRD FXM, 1 TRD SPL) and 8 ISA security-transfer cash values (`cash_value`).
+  - On the production copy, the app's accounting snapshot was byte-identical before and after, for all 7 portfolios.
+  - This is the recorded, one-off exception to transaction immutability (ACCOUNTING.md §15 item 3), as on DEV on 17-12-2026.
+- *The deployment window is NOT yet approved.* Nothing on production starts until the owner approves it.
+
+**Deployment grouped into six self-checking blocks (`deploy/broker-ingestion/RUNBOOK.md`; 23-12-2026)**, to minimise the owner's manual steps.
+- *Database step.* Block 2 applies the six migrations, the correction and the IBKR setup in ONE transaction (`psql --single-transaction`, `ON_ERROR_STOP`).
+  - A refusal by any script changes nothing, and the block restarts the app on its old code.
+  - Before applying, it takes and verifies a backup and confirms that production's IBKR data and schema are exactly as rehearsed.
+- *Credentials.* The automation credentials are DEV's three proven settings files, copied by the owner through PVE-Home. This includes `ibkr-flex-queries.env` (v2 and control query ids, token expiry), which the credential scripts do not create.
+- *Tested.* The blocks were run exactly as written, against a fresh restore of the production backup inside the rehearsal database container, with stand-ins for sudo, git, npm, curl and systemd:
+  - Block 1 passed, including correcting file permissions.
+  - Block 2 reached the byte-identical rehearsed state, and a second run was refused with nothing changed.
+  - A failure injected into the last of the eight scripts rolled everything back, migrations and correction included, and restarted the app; a genuine run afterwards reached the rehearsed state.
+  - Block 3 passed: the build gets the production env without the database password, the report-store line is never duplicated, and a re-run or an unexpected commit is handled.
+  - Blocks 5 and 6 passed.

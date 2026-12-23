@@ -144,7 +144,10 @@ Tested on 23-12-2026 with the DEV backup of 16-12-2026 as a stand-in:
 ## Phase 3: production change window
 
 **See `RUNBOOK.md`.** It replaces the outline that was here; it was written from the rehearsal
-on the real production backup.
+on the real production backup. It groups the deployment into six self-checking blocks, and the
+database step runs in one all-or-nothing transaction. The blocks were tested as written against
+a fresh restore of the production backup, including an injected failure. Approved 23-12-2026:
+the rehearsal, the kit and the pre-C15 correction. The deployment window is not yet approved.
 
 ## Rehearsal on the production backup (23-12-2026)
 
