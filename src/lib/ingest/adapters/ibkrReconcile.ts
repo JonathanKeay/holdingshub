@@ -12,26 +12,39 @@
 //     engine (ledgerProjection.ts): projected (current rows plus the planned
 //     rows, before anything is written) or binding (stored rows, after).
 //
-// The agreed four-part rule, exactly, with no tolerance:
-//   1. Currency balances. Per currency: the anchor balance (the last accepted
-//      reconciliation) plus every broker movement after it up to D equals
-//      the control report's ending cash; and the control report's own
-//      starting cash plus D's movements equals its ending cash. Exact.
+// The agreed four-part rule (reconciliation standard revised by the owner on
+// 2026-12-23: cash to the penny or cent in its own currency, broker-side FX
+// to the penny in base currency, share quantities and transactions exact;
+// the full unrounded differences are always recorded):
+//   1. Currency balances, cumulative. Per currency: the fixed anchor balance
+//      plus every broker movement after it up to D matches the control
+//      report's ending cash to the penny or cent; and the control report's
+//      own starting cash plus D's movements matches its ending cash to the
+//      penny or cent. "Matches to the penny or cent" means the difference,
+//      rounded to 2 decimals, is zero (less than half a penny or cent). The
+//      anchor is never moved forward, so sub-penny differences cannot be
+//      hidden by rebasing: they accumulate and pause once they reach half a
+//      penny or cent.
 //   2. Base-currency cash. HoldingsHub's base cash equals, to the penny, the
 //      broker's base cash plus the base cost basis of its foreign cash plus
 //      the itemised reconciling items. The unrounded residual is recorded.
 //   3. Revaluation, separately. The broker's base ending cash minus the
-//      Part 2 figure minus its reported unrealised FX equals exactly IBKR's
-//      FX Balances quantity discrepancy times the close rate plus IBKR's
-//      stated rounding (FX value to 6 decimals, base ending cash to 9).
-//   4. Itemised reconciling items, never a tolerance: the approved standing
-//      items (ibkrReconcilingItems.ts), deferred FXM days (timing items, at
-//      the exact amount in the same v2 report), and items detected from the
+//      Part 2 figure minus its reported unrealised FX, less the effect of
+//      IBKR's FX Balances quantity discrepancy (discrepancy x close), matches
+//      zero to the penny in base currency, and so do IBKR's own identities
+//      (FX value = quantity x close; unrealised = value - cost basis; base
+//      ending cash = base cash + foreign cash x close). IBKR's stated
+//      rounding (FX value, base ending cash) is recorded, not required.
+//   4. Itemised reconciling items: the approved standing items
+//      (ibkrReconcilingItems.ts), deferred FXM days (timing items, at the
+//      exact amount in the same v2 report), and items detected from the
 //      broker's records (a Forex P/L line posted after its cash transaction,
-//      valued at a different rate: the ADR-fee mechanism). Any new item, any
-//      change in the FX Balances quantity discrepancy and anything not
-//      explained exactly pauses automation.
-// Plus holdings: every open position's quantity equals HoldingsHub's.
+//      valued at a different rate: the ADR-fee mechanism). Any new item
+//      pauses automation. An FX Balances quantity discrepancy whose base
+//      effect is less than half a penny is recorded and does not pause; one
+//      of half a penny or more needs an approved item at its exact value, so
+//      any change in it pauses, as before.
+// Plus holdings: every open position's quantity equals HoldingsHub's, exactly.
 //
 // Nothing here changes an accounting rule or a stored value. The output
 // never contains a full account number.
@@ -111,7 +124,8 @@ export type IbkrReconciliation = {
 
 type Part1Row = {
   currency: string; anchor: string; movementsAfterAnchor: number; movementTotal: string; rebuilt: string;
-  control: string; difference: string; startOfDay: string; movementsOnDate: number; startPlusDate: string; ok: boolean;
+  /** difference = rebuilt - control; startDifference = startPlusDate - control. Unrounded, always recorded. */
+  control: string; difference: string; startOfDay: string; movementsOnDate: number; startPlusDate: string; startDifference: string; ok: boolean;
 };
 type AccountResult = {
   portfolioId: string; portfolio: string; account: string;
@@ -122,15 +136,27 @@ type AccountResult = {
     expected: string; expectedPenny: string; residual: string;
   } | null;
   part3: {
-    ok: boolean; baseEndingCash: string; part2Figure: string; unrealized: string; difference: string;
+    /** residual = difference - quantityEffect: IBKR's own rounding, unrounded; must be under half a penny. */
+    ok: boolean; baseEndingCash: string; part2Figure: string; unrealized: string; difference: string; residual: string;
     explanation: { quantityEffect: string; fxValueRounding: string; baseCashRounding: string; total: string };
     identities: { name: string; ok: boolean; detail: string }[];
   } | null;
-  fxQuantity: { currency: string; fxBalances: string; cashReport: string; discrepancy: string; effect: string; approved: boolean; previous: string | null; changed: boolean }[];
+  /** material: the base effect is half a penny or more (only then does it need an approved item; any change pauses). */
+  fxQuantity: { currency: string; fxBalances: string; cashReport: string; discrepancy: string; effect: string; material: boolean; approved: boolean; previous: string | null; changed: boolean }[];
   holdings: { symbol: string; ticker: string | null; holdingsHub: string; broker: string; ok: boolean }[];
 };
 
 // ---------------------------------------------------------------- helpers
+
+/**
+ * True when two figures match to the penny or cent: their difference, rounded
+ * to 2 decimals (half away from zero), is zero, i.e. it is less than half a
+ * penny or cent. Used only for broker-side balances (Parts 1 and 3); share
+ * quantities and transaction details stay exact.
+ */
+export function withinHalfPenny(difference: Dec): boolean {
+  return isZero(round(difference, 2));
+}
 
 export function shortAccount(a: string): string {
   return /^U\d{5,}$/.test(a) ? `U…${a.slice(-3)}` : a;
@@ -357,13 +383,16 @@ export function reconcileIbkr(input: IbkrReconInput): IbkrReconciliation {
       const mTotal = sum(after.map((m) => m.amount));
       const rebuilt = add(a, mTotal);
       const startPlus = add(starting, sum(onD.map((m) => m.amount)));
-      const ok = eq(rebuilt, ending) && eq(startPlus, ending);
+      const difference = sub(rebuilt, ending);
+      const startDifference = sub(startPlus, ending);
+      const ok = withinHalfPenny(difference) && withinHalfPenny(startDifference);
       out.part1.currencies.push({ currency: ccy, anchor: str(a), movementsAfterAnchor: after.length, movementTotal: str(mTotal), rebuilt: str(rebuilt),
-        control: str(ending), difference: str(sub(rebuilt, ending)), startOfDay: str(starting), movementsOnDate: onD.length, startPlusDate: str(startPlus), ok });
+        control: str(ending), difference: str(difference), startOfDay: str(starting), movementsOnDate: onD.length, startPlusDate: str(startPlus),
+        startDifference: str(startDifference), ok });
       if (!ok) {
         out.part1.ok = false;
         issue('mismatch', 'part1_currency_balance', name,
-          `Part 1 ${ccy}: anchor ${str(a)} + movements ${str(mTotal)} = ${str(rebuilt)}; start of ${D} ${str(starting)} + that day's movements = ${str(startPlus)}; control ending cash ${str(ending)}.`);
+          `Part 1 ${ccy}: anchor ${str(a)} + movements ${str(mTotal)} = ${str(rebuilt)}; start of ${D} ${str(starting)} + that day's movements = ${str(startPlus)}; control ending cash ${str(ending)} (differences ${str(difference)} and ${str(startDifference)}; they must be under half a penny or cent).`);
       }
     }
     if (unsupported.length > 0) out.part1.ok = false;
@@ -435,8 +464,8 @@ export function reconcileIbkr(input: IbkrReconInput): IbkrReconciliation {
       }
       const qFx = dec(fx.quantity); const close = dec(fx.close); const value = dec(fx.value); const cost = neg(dec(fx.costBasis)); const unr = dec(fx.unrealized);
       const product = mul(qFx, close);
-      identities.push({ name: `${ccy} FX value = quantity x close, rounded to 6 decimals`, ok: eq(round(product, 6), value), detail: `${str(qFx)} x ${str(close)} = ${str(product)}; value ${str(value)}` });
-      identities.push({ name: `${ccy} unrealised = value - cost basis`, ok: eq(sub(value, cost), unr), detail: `${str(value)} - ${str(cost)} = ${str(sub(value, cost))}; unrealised ${str(unr)}` });
+      identities.push({ name: `${ccy} FX value = quantity x close, to the penny`, ok: withinHalfPenny(sub(product, value)), detail: `${str(qFx)} x ${str(close)} = ${str(product)}; value ${str(value)}` });
+      identities.push({ name: `${ccy} unrealised = value - cost basis, to the penny`, ok: withinHalfPenny(sub(sub(value, cost), unr)), detail: `${str(value)} - ${str(cost)} = ${str(sub(value, cost))}; unrealised ${str(unr)}` });
       qtyEffect = add(qtyEffect, mul(sub(qCash, qFx), close));
       valueRounding = add(valueRounding, sub(product, value));
       cashTimesClose = add(cashTimesClose, mul(qCash, close));
@@ -446,27 +475,32 @@ export function reconcileIbkr(input: IbkrReconInput): IbkrReconciliation {
       const approvedItem = input.approved.fxQuantity.find((x) => x.portfolio === name && x.currency === ccy);
       const previous = input.previousFxQuantity?.[key] ?? approvedItem?.discrepancy ?? null;
       const changed = previous === null ? !isZero(discrepancy) : !eq(dec(previous), discrepancy);
-      out.fxQuantity.push({ currency: ccy, fxBalances: str(qFx), cashReport: str(qCash), discrepancy: str(discrepancy), effect: str(mul(neg(discrepancy), close)),
-        approved: !!approvedItem, previous, changed });
-      if (!isZero(discrepancy) && !approvedItem) {
+      const effect = mul(neg(discrepancy), close);
+      const material = !withinHalfPenny(effect);
+      out.fxQuantity.push({ currency: ccy, fxBalances: str(qFx), cashReport: str(qCash), discrepancy: str(discrepancy), effect: str(effect),
+        material, approved: !!approvedItem, previous, changed });
+      if (!material) {
+        // Recorded above, unrounded; under half a penny in base currency: no approval needed, no pause.
+      } else if (!approvedItem) {
         issue('new_item', 'fx_quantity_not_approved', name, `Part 3: IBKR's FX Balances ${ccy} quantity differs from its Cash Report by ${str(discrepancy)}; no approved item covers this account and currency.`);
       } else if (approvedItem && changed) {
         issue('new_item', 'fx_quantity_changed', name, `Part 3: IBKR's FX Balances ${ccy} quantity discrepancy changed from ${previous} to ${str(discrepancy)}; automation pauses until the change is explained and approved.`);
       }
     }
     const baseRounding = sub(E, add(brokerCash, cashTimesClose));
-    identities.push({ name: 'base ending cash = base cash + foreign cash x close, rounded to 9 decimals', ok: eq(round(add(brokerCash, cashTimesClose), 9), E),
+    identities.push({ name: 'base ending cash = base cash + foreign cash x close, to the penny', ok: withinHalfPenny(baseRounding),
       detail: `${str(brokerCash)} + ${str(cashTimesClose)} = ${str(add(brokerCash, cashTimesClose))}; ending ${str(E)}` });
     const explanation = add(add(qtyEffect, valueRounding), baseRounding);
-    const part3Ok = !unvalued && identities.every((i) => i.ok) && eq(explanation, difference);
+    const residual = sub(difference, qtyEffect);
+    const part3Ok = !unvalued && identities.every((i) => i.ok) && withinHalfPenny(residual);
     out.part3 = {
-      ok: part3Ok, baseEndingCash: str(E), part2Figure: str(part2Figure), unrealized: str(unrealized), difference: str(difference),
+      ok: part3Ok, baseEndingCash: str(E), part2Figure: str(part2Figure), unrealized: str(unrealized), difference: str(difference), residual: str(residual),
       explanation: { quantityEffect: str(qtyEffect), fxValueRounding: str(valueRounding), baseCashRounding: str(baseRounding), total: str(explanation) },
       identities,
     };
     if (!part3Ok) {
       const failed = identities.filter((i) => !i.ok).map((i) => i.name);
-      issue('mismatch', 'part3_revaluation', name, `Part 3: difference ${str(difference)} is not explained exactly${failed.length ? ` (failed: ${failed.join('; ')})` : ` (explained ${str(explanation)})`}.`);
+      issue('mismatch', 'part3_revaluation', name, `Part 3: difference ${str(difference)} less the FX Balances quantity effect ${str(qtyEffect)} leaves ${str(residual)}, not under half a penny${failed.length ? ` (failed: ${failed.join('; ')})` : ''}.`);
     }
 
     // ---- Holdings: quantities, both directions

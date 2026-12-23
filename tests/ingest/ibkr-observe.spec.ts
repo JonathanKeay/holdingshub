@@ -6,7 +6,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { randomUUID, createHash } from 'node:crypto';
 import { FakeDb } from './fakeSupabase';
 import { ISA_NO, TRD_NO } from './ibkrFixtures';
-import { controlBytes, v2Report, CONTROL_ACCOUNTS, NO_ITEMS, D, NOW, PISA, PTRD, ACME, POLB, ANCHOR_DATE } from './ibkrControlFixtures';
+import { controlBytes, v2Report, CONTROL_ACCOUNTS, MATERIAL_FX_ACCOUNTS, NO_ITEMS, D, NOW, PISA, PTRD, ACME, POLB, ANCHOR_DATE } from './ibkrControlFixtures';
 
 vi.mock('yahoo-finance2', () => ({ default: { quoteSummary: async () => { throw new Error('offline in tests'); } } }));
 vi.mock('@/lib/logo', () => ({ fetchCompanyWeburlFromFinnhub: async () => null }));
@@ -175,10 +175,15 @@ describe('observe run: deliberately unsuccessful', () => {
     expect(r.reconciliation!.issues.map((i) => i.code)).toContain('control_accounts');
   });
   it('a new reconciling item alone proposes a PAUSE, never an import', async () => {
-    const approved = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000001', recordedFor: D, approved: 'test' }] };
-    const r = await run({ approved });
+    const approved = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.009', recordedFor: D, approved: 'test' }] };
+    const r = await run({ approved, control: file(controlBytes(MATERIAL_FX_ACCOUNTS(), { date: D })) });
     expect(r.proposedOutcome).toMatchObject({ code: 'would_pause', reasons: ['new_reconciling_item'] });
-    expect(r.fxQuantity).toEqual([expect.objectContaining({ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0', previous: '0.000001', changed: true })]);
+    expect(r.fxQuantity).toEqual([expect.objectContaining({ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.01', previous: '0.009', material: true, changed: true })]);
+    // The same change under half a penny in base is recorded and does not pause (standard of 2026-12-23).
+    const small = await run({ approved: { ...NO_ITEMS, fxQuantity: [{ ...approved.fxQuantity[0], discrepancy: '0.000001' }] } });
+    expect(small.proposedOutcome.code).toBe('would_import');
+    expect(small.fxQuantity).toEqual([expect.objectContaining({ discrepancy: '0', previous: '0.000001', material: false, changed: true })]);
+    expect(small.newItems).toEqual([]);
   });
   it('a report that needs new assets stops', async () => {
     db.t.assets = db.t.assets.filter((a) => a.id !== ACME);
@@ -299,7 +304,9 @@ describe('helpers', () => {
 });
 
 describe('Step 4: pause state, items needing approval and app approvals', () => {
-  const CHANGED_FX = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000001', recordedFor: D, approved: 'test' }] };
+  // A material FX Balances quantity discrepancy (0.01 USD, effect -0.008 GBP) whose approved value (0.009) has changed.
+  const CHANGED_FX = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.009', recordedFor: D, approved: 'test' }] };
+  const MATERIAL = file(controlBytes(MATERIAL_FX_ACCOUNTS(), { date: D }));
   const pauseRow = (over: Record<string, unknown> = {}) => ({ id: '00000000-0000-0000-0000-0000000d0001', user_id: U, broker: 'IBKR', kind: 'pause', actor: 'owner',
     follows: null, run_id: null, reason_code: 'manual', note: null, details: {}, created_at: '2026-04-01T10:00:00Z', ...over });
 
@@ -320,25 +327,25 @@ describe('Step 4: pause state, items needing approval and app approvals', () => 
     expect(r.proposedOutcome.code).toBe('would_import');
   });
   it('lists the exact item needing approval with its fingerprint; evaluating exactly that approval passes', async () => {
-    const r = await run({ approved: CHANGED_FX });
+    const r = await run({ approved: CHANGED_FX, control: MATERIAL });
     expect(r.proposedOutcome.code).toBe('would_pause');
-    expect(r.newItems).toEqual([expect.objectContaining({ kind: 'fx_quantity', portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0', previous: '0.000001', reconciliationDate: D })]);
+    expect(r.newItems).toEqual([expect.objectContaining({ kind: 'fx_quantity', portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.01', previous: '0.009', reconciliationDate: D })]);
     expect(r.newItems[0].fingerprint).toMatch(/^[0-9a-f]{64}$/);
-    const ok = await run({ approved: CHANGED_FX, evaluateApprovals: r.newItems });
+    const ok = await run({ approved: CHANGED_FX, control: MATERIAL, evaluateApprovals: r.newItems });
     expect(ok.reconciliation!.status).toBe('ok');
     expect(ok.newItems).toEqual([]);
     expect(ok.proposedOutcome.code).toBe('would_import');
     expect(ok.appApprovals).toEqual({ stored: 0, evaluated: 1 });
     // A different value is not covered.
-    const wrong = await run({ approved: CHANGED_FX, evaluateApprovals: [{ ...r.newItems[0], discrepancy: '0.0000001' }] });
+    const wrong = await run({ approved: CHANGED_FX, control: MATERIAL, evaluateApprovals: [{ ...r.newItems[0], discrepancy: '0.0100001' }] });
     expect(wrong.reconciliation!.status).toBe('new_item');
   });
   it('approvals stored with a resume are used by later attempts', async () => {
-    const r = await run({ approved: CHANGED_FX });
+    const r = await run({ approved: CHANGED_FX, control: MATERIAL });
     db.t.automation_decisions.push(pauseRow({ reason_code: 'new_reconciling_item', actor: 'job' }),
       pauseRow({ id: '00000000-0000-0000-0000-0000000d0002', kind: 'resume', follows: '00000000-0000-0000-0000-0000000d0001', reason_code: 'approved_items', note: 'n',
         details: { approvedItems: r.newItems } }));
-    const later = await run({ approved: CHANGED_FX });
+    const later = await run({ approved: CHANGED_FX, control: MATERIAL });
     expect(later.appApprovals.stored).toBe(1);
     expect(later.reconciliation!.status).toBe('ok');
     expect(later.proposedOutcome.code).toBe('would_import');

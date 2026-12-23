@@ -163,6 +163,7 @@ Replay order is date, then `created_at`, then type priority. Stored dates have n
     3. **Revaluation, separately.** The statement's base-currency ending cash exceeds the figure in part 2 by exactly the broker's reported unrealised currency gain (or falls short by its loss). This is checked, never compared directly with HoldingsHub cash.
     4. **Itemised reconciling items, never a tolerance.** Any difference must be traced to specific broker records. Each item is recorded with its amount, calculation method and broker references in the reconciliation evidence. No general tolerance, balancing transaction or adjustment is used. Approving one specific item does not permit unexplained differences of a similar size elsewhere.
     For a single-currency account this reduces to: statement ending cash equals HoldingsHub cash, to the penny.
+    **IBKR standard revised (owner, 2026-12-23; see the end of §17):** broker-side cash balances (part 1) match to the penny or cent in their own currency and broker-side FX (part 3) to the penny in base currency; share quantities and transaction details stay exact; full unrounded differences are recorded; part 1 stays cumulative from the fixed anchor. Parts 2 and 4 are unchanged.
   - **T212 cash:** the account summary cash against HoldingsHub cash plus the cash effect of exported rows not yet imported. The summary's cash formula is undocumented, so it is proven during supervised runs; until then the check is warning-only.
   - A mismatch sends a notification and pauses automation for that account.
 - **Notifications:**
@@ -1304,7 +1305,7 @@ No wider application redesign. Step 4's functional design (pause handling, held-
 - *Production readiness checklist (document only; every production action needs its own explicit approval).*
   1. Evidence on DEV: the supervised first genuine insertion (through the one-time hold and release) completed, read back and bound OK; the schedule then ran unattended on DEV with the expected outcomes (no fixed number of days).
   2. Production backup taken and restore-verified before any change.
-  3. Migrations `20261221090000_automation_decisions` and `20261222090000_automation_commit_guard` applied to production, then verified (function signatures, grants, guard checks without owner data).
+  3. **All six** ingestion migrations applied to production in order, each verified (function signatures, grants, guard checks without owner data) before the next: `20261217090000_broker_ingestion_foundation`, `20261218090000_ingest_commit_run_binding`, `20261219090000_ingest_commit_broker_id_recheck`, `20261220090000_ingest_commit_adoption_full_row_check`, `20261221090000_automation_decisions`, `20261222090000_automation_commit_guard`. (Corrected 2026-12-22: this item first named only the last two; the native importer and the CSV import route need all six.)
   4. Code: the Step 4, 5 and 6 commits deployed to production; build and smoke check of the Import page (manual import unchanged).
   5. Production configuration and credentials on the production host only (owner-only files): automation config (owner, the two IBKR portfolios, state folder, `"autoConfirm": true`, `"holdNewRows": true` for the first production insertion, `"dailySuccess": true`), Flex token and query ids with `IBKR_FLEX_TOKEN_EXPIRES`, Pushover keys, report store path. Never copied from DEV files by a script; nothing printed.
   6. First production run in observe mode (database fingerprint unchanged), then one supervised automatic attempt.
@@ -1312,3 +1313,43 @@ No wider application redesign. Step 4's functional design (pause handling, held-
   8. Production timers enabled (user units with linger, or the host's equivalent), first scheduled runs watched.
   9. Daily success messages stay on until the owner approves switching them off; `"holdNewRows"` removed after the first production insertion has been released and verified.
   10. Rollback: disable the timers (automation stops; manual import unaffected); the database changes are additive.
+
+**Production deployment plan: ACCEPTED (user, 2026-12-22) with decisions.** Planning only; every production step still needs its own explicit approval.
+- *Separation kept.* DEV keeps no access to production. The owner runs every production command, guided step by step (scripts and expected results prepared on DEV).
+- *Rehearsal (Essential).* The whole sequence (six migrations, code, data preparation, adoption dry runs, catch-up import preview, reconciliation, and old code against the new schema) is rehearsed first on an isolated copy of a production backup, restored into a separate scratch database on DEV (never DEV's own database).
+- *Facts first.* Production's actual transaction history (including IBKR rows after 25-09-2026 imported by the Power Query, which must be adopted, never re-inserted) and its migration history are established from read-only checks before anything is prepared.
+- *Production-mode change (approved, not started).* The automation tools gain an explicit production mode: the configuration names the environment file and the exact expected database host; anything else is refused. The DEV safeguards (local DEV stack only) stay as they are.
+- *All six migrations* are required (production readiness checklist item 3, corrected above).
+- *Rollback never silently discards transactions.* The change window is kept closed to other writes (app and price streamer stopped from the backup until verification). Before any restore, the live database is compared with the backup and every transaction, transfer, import run and decision created or changed since the backup is exported and listed; a restore proceeds only with the owner's explicit decision on that list, and the listed rows are re-applied or re-imported afterwards.
+- *Single scheduler.* Before production scheduling is activated, the DEV timers are disabled, `autoConfirm` is removed from the DEV configuration, and it is verified that no DEV attempt or health check is still running (job lock free, no active unit).
+- *Environment label (promoted from Desirable).* Automation notifications carry a simple DEV or PROD identifier.
+- *Open DEV prerequisite.* The supervised first genuine insertion on DEV (hold, review, release) remains before Step 7 acceptance and production.
+
+**Reconciliation standard revised (owner, 2026-12-23).** In development and testing on DEV; not committed; automation stays paused until the owner accepts the results.
+- *Trigger.* The 23-12-2026 13:00 attempt (D = 22-12) paused on `reconciliation_mismatch`, with nothing imported. The ISA Part 1 differences were USD +0.00000001 and GBP −0.000000005, and the TRD FX Balances quantity discrepancy changed by 0.00000025 (0.000006021 to 0.000006271). All of these are IBKR's own published precision (conversion legs to 8 decimals, Forex P/L and FX Balances quantities to 6, Cash Report to 9), not missing or wrong transactions.
+- *Investigation result (recorded, not used by the rule).* IBKR rounds its 6-decimal quantities half away from zero. This explained 210 of 210 paired lines, against 198 for truncation and 209 for half-even. The changes in the TRD FX quantity discrepancy equal exactly the rounding of each new USD movement to 6 decimals. Its level has carried a constant 0.000002 since at least 25-09-2026, unexplained and immaterial.
+- *Revised standard (owner).*
+  - Cash balances match to the nearest penny or cent in their own currency.
+  - Broker-side FX reconciliation matches to the nearest penny in base currency.
+  - Share quantities and individual transaction details remain exact.
+  - Actual booked broker amounts are used.
+  - Full unrounded differences are recorded.
+  - Balances are reconciled cumulatively, with no daily rebasing.
+  - All duplicate-prevention, approved-item, import and recovery safeguards are kept.
+  - Automation does not pause solely because of immaterial sub-penny broker rounding.
+- *Implementation* (`adapters/ibkrReconcile.ts`; IBKR-specific; no accounting, import or database change). "Matches to the penny or cent" means the difference, rounded to 2 decimals, is zero (under half a penny or cent: 0.004999999 passes, 0.005 pauses).
+  - **Part 1:** both checks (from the fixed anchor and from the control's own starting cash) use this test. Both differences are recorded unrounded. The anchor is never moved forward, so sub-penny differences accumulate and pause once they reach half a penny or cent.
+  - **Part 3:**
+    - The difference less the FX quantity effect (discrepancy × close) must be under half a penny, and so must each of IBKR's identities. IBKR's stated rounding is recorded.
+    - An FX quantity discrepancy whose base effect is under half a penny is recorded and does not need approval.
+    - One of half a penny or more still needs an approved item at its exact value, and any change pauses.
+  - **Parts 2 and 4 and holdings:** unchanged (penny rule; every new itemised item pauses until approved; holdings exact).
+  - **Conversion legs:** unchanged. The v2 Trades section carries no booked foreign amount, so the existing rule stays (foreign leg = −Quantity × TradePrice to 8 decimals; GBP leg = booked Quantity).
+
+**Permanent project requirement: proportionate financial validation (owner, 2026-12-23).** HoldingsHub is a personal portfolio tracker, not a forensic accounting platform. This applies to IBKR, Trading 212 and every future integration:
+- **Cash balances:** match to the nearest penny or cent in their own currency.
+- **Broker-side FX and revaluation:** match to the nearest penny in base currency.
+- **Exact:** share quantities, individual transaction details and duplicate prevention.
+- **Recorded, never a reason to pause:** full unrounded differences are kept for diagnosis. Sub-penny broker rounding is never a reason to pause, and a broker's internal rounding conventions are not reverse-engineered unless a material difference requires it.
+- **Material differences still pause:** a difference of half a penny or cent or more stops or pauses as before. Balances are reconciled cumulatively, never rebased daily, so small differences cannot be hidden. Approved-item, import and recovery safeguards are kept.
+

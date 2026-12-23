@@ -89,6 +89,7 @@ Scope discipline:
 - Prefer the simplest reliable solution; reuse existing functionality (import route validation/insert, accounting engine, import page).
 - No speculative features, unnecessary abstraction, extra infrastructure, elaborate configuration interfaces or unrelated improvements.
 - Preserve the accounting engine and existing application behaviour.
+- Proportionate financial validation (permanent requirement, 2026-12-23; applies to IBKR, Trading 212 and every future integration): HoldingsHub is a personal portfolio tracker, not a forensic accounting platform. Cash balances match to the penny or cent in their own currency, and broker-side FX to the penny in base currency. Share quantities, transaction details and duplicate prevention stay exact. Full unrounded differences are recorded. Sub-penny broker rounding never pauses and is not reverse-engineered. Reconciliation stays cumulative, with no daily rebasing. Details: `docs/BROKER-INGESTION-DESIGN.md`.
 - Label every proposed item **Essential** (safe and correct operation — the only items in the core plan), **Desirable** or **Out of scope** (both recorded separately and need explicit approval).
 
 Reference material:

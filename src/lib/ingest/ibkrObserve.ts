@@ -114,7 +114,7 @@ export type ObserveRecord = {
   gates: Gate[];
   plan: IbkrReconOutcome['plan'] | null;
   residuals: ResidualRecord[];
-  fxQuantity: { portfolio: string; currency: string; discrepancy: string; effect: string; approved: boolean; previous: string | null; changed: boolean }[];
+  fxQuantity: { portfolio: string; currency: string; discrepancy: string; effect: string; material?: boolean; approved: boolean; previous: string | null; changed: boolean }[];
   dataFingerprint: { before: string | null; after: string | null; unchanged: boolean | null; transactions: number | null; transfers: number | null };
   stop: { code: string; message: string } | null;
   /** Step 4: the recorded pause state when the attempt ran (read only). */
@@ -308,7 +308,8 @@ export function itemsNeedingApproval(r: IbkrReconciliation | null): AppApprovedI
       out.push({ ...base, fingerprint: itemFingerprint(base) });
     }
     for (const q of a.fxQuantity) {
-      const needs = (!q.approved && !isZero(dec(q.discrepancy))) || (q.approved && q.changed);
+      // Only a discrepancy whose base effect is half a penny or more needs approval (standard revised 2026-12-23).
+      const needs = q.material && ((!q.approved && !isZero(dec(q.discrepancy))) || (q.approved && q.changed));
       if (!needs) continue;
       const base = { kind: 'fx_quantity' as const, portfolio: a.portfolio, currency: q.currency, discrepancy: q.discrepancy, previous: q.previous, reconciliationDate: r.date };
       out.push({ ...base, fingerprint: itemFingerprint(base) });
@@ -441,7 +442,7 @@ export async function observeIbkr(args: {
 
   for (const a of recon?.reconciliation?.accounts ?? []) {
     for (const q of a.fxQuantity) {
-      record.fxQuantity.push({ portfolio: a.portfolio, currency: q.currency, discrepancy: q.discrepancy, effect: q.effect, approved: q.approved, previous: q.previous, changed: q.changed });
+      record.fxQuantity.push({ portfolio: a.portfolio, currency: q.currency, discrepancy: q.discrepancy, effect: q.effect, material: q.material, approved: q.approved, previous: q.previous, changed: q.changed });
     }
     if (!a.part2) continue;
     const name = nameOf.get(a.portfolioId) ?? a.portfolio;

@@ -10,7 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { FakeDb } from './fakeSupabase';
 import { ISA_NO, TRD_NO } from './ibkrFixtures';
-import { controlBytes, v2Report, CONTROL_ACCOUNTS, NO_ITEMS, D, NOW, PISA, PTRD, ACME, POLB, ANCHOR_DATE } from './ibkrControlFixtures';
+import { controlBytes, v2Report, CONTROL_ACCOUNTS, MATERIAL_FX_ACCOUNTS, NO_ITEMS, D, NOW, PISA, PTRD, ACME, POLB, ANCHOR_DATE } from './ibkrControlFixtures';
 
 vi.mock('yahoo-finance2', () => ({ default: { quoteSummary: async () => { throw new Error('offline in tests'); } } }));
 vi.mock('@/lib/logo', () => ({ fetchCompanyWeburlFromFinnhub: async () => null }));
@@ -34,7 +34,9 @@ const START = {
   balances: { 'IBKR ISA STK': { GBP: '500' }, 'IBKR TRD STK': { GBP: '10', USD: '200' } },
   acceptedResiduals: { reconciliationDate: '2026-03-30', residuals: {} },
 };
-const CHANGED_FX = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000001', recordedFor: D, approved: 'test' }] };
+// A material FX Balances quantity discrepancy (0.01 USD, effect -0.008 GBP; useMaterialControl) whose approved value (0.009) has changed.
+// Under half a penny a change is recorded only (standard of 2026-12-23), so these tests need a material one.
+const CHANGED_FX = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.009', recordedFor: D, approved: 'test' }] };
 const sha = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
 
 let db: FakeDb;
@@ -80,6 +82,12 @@ beforeEach(async () => {
   await writeAutomationStatus(status(), { root });
 });
 afterEach(async () => { await fs.rm(base, { recursive: true, force: true }); });
+async function useMaterialControl() {
+  const control = controlBytes(MATERIAL_FX_ACCOUNTS(), { date: D });
+  controlSha = sha(control);
+  await storeReport(control, { root });
+  await writeAutomationStatus(status(), { root });
+}
 
 const ctx = (over: Partial<ControlContext> = {}): ControlContext => ({ supabase: db.client(), userId: U, now: NOW, store: { root }, start: START, approved: NO_ITEMS, ...over });
 
@@ -270,6 +278,7 @@ describe('pause and resume: verified now, never on a stale result', () => {
     expect(await resumeAutomation(ctx(), { pauseId: randomUUID(), note: 'n' })).toMatchObject({ ok: false, code: 'changed', status: 409 });
   });
   it('items needing approval: exactly those items must be approved; approval and resume are one decision; later checks use it', async () => {
+    await useMaterialControl();
     const p = await pauseAsJob('new_reconciling_item');
     const c = await runCheck(ctx({ approved: CHANGED_FX }));
     if (!c.ok) throw new Error('check');
@@ -287,11 +296,18 @@ describe('pause and resume: verified now, never on a stale result', () => {
     const later = await runCheck(ctx({ approved: CHANGED_FX }));
     expect(later.ok && later.check.passed).toBe(true);
   });
+  it('a sub-penny FX quantity change needs no approval: the check passes and nothing is listed (standard of 2026-12-23)', async () => {
+    const c = await runCheck(ctx({ approved: { ...NO_ITEMS, fxQuantity: [{ ...CHANGED_FX.fxQuantity[0], discrepancy: '0.000001' }] } }));
+    if (!c.ok) throw new Error('check');
+    expect(c.check.passed).toBe(true);
+    expect(c.check.newItems).toEqual([]);
+  });
   it('approving is refused when there is nothing to approve', async () => {
     const p = await pauseAsJob();
     expect(await resumeAutomation(ctx(), { pauseId: p, note: 'n', approve: ['a'.repeat(64)] })).toMatchObject({ ok: false, code: 'nothing_to_approve' });
   });
   it('an approved item does not cover anything else: a further discrepancy still fails', async () => {
+    await useMaterialControl();
     const p = await pauseAsJob('new_reconciling_item');
     const c = await runCheck(ctx({ approved: CHANGED_FX }));
     if (!c.ok) throw new Error('check');

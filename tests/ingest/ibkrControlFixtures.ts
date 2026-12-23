@@ -81,6 +81,19 @@ export const CONTROL_ACCOUNTS = (): CtlAccount[] => [
       { currency: 'USD', quantity: '78.2', costBasis: '-60', close: '0.8', value: '62.56', unrealized: '2.56' }] },
 ];
 
+/**
+ * The standard control report with a MATERIAL FX Balances quantity discrepancy
+ * on TRD USD: quantity 78.21 against Cash Report 78.2 (discrepancy 0.01, base
+ * effect -0.008 at close 0.8, half a penny or more), IBKR's own figures kept
+ * consistent (value 62.568, unrealised 2.568).
+ */
+export const MATERIAL_FX_ACCOUNTS = (): CtlAccount[] => {
+  const a = CONTROL_ACCOUNTS();
+  const t = a[1];
+  t.fx[1] = { ...t.fx[1], quantity: '78.21', value: '62.568', unrealized: '2.568' };
+  return a;
+};
+
 export const ANCHOR = () => ({ date: ANCHOR_DATE, source: 'synthetic', balances: { [PISA]: { GBP: '500' }, [PTRD]: { GBP: '10', USD: '200' } } });
 
 export const FIGURES = () => ({

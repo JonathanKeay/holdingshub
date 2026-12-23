@@ -9,7 +9,7 @@ import { IBKR_APPROVED_ITEMS, IBKR_APPROVED_CASH_ITEMS, withAppApprovals } from 
 import { dec, sum, str } from '@/lib/ingest/decimal';
 import { cash, fx, trade, xfer, caLeg, ISA_NO, TRD_NO } from './ibkrFixtures';
 import {
-  controlBytes, v2Report, V2_ROWS, CONTROL_ACCOUNTS, ANCHOR, FIGURES, RECON_ACCOUNTS, ASSETS, NO_ITEMS,
+  controlBytes, v2Report, V2_ROWS, CONTROL_ACCOUNTS, MATERIAL_FX_ACCOUNTS, ANCHOR, FIGURES, RECON_ACCOUNTS, ASSETS, NO_ITEMS,
   D, NOW, PISA, PTRD, ACME, type CtlAccount,
 } from './ibkrControlFixtures';
 
@@ -56,12 +56,33 @@ describe('reconcileIbkr: the standard scenario reconciles exactly', () => {
 });
 
 describe('Part 1: currency balances are rebuilt exactly from the broker movements', () => {
-  it('detects a broker movement missing from the report (control figure differs by 0.000000001)', () => {
-    const r = run({ control: (a) => { trdCtl(a).cash[1].end = '78.200000001'; } });
+  it('matches to the cent: a sub-cent difference is recorded unrounded and does not pause; half a cent or more pauses (standard of 2026-12-23)', () => {
+    const sub = run({ control: (a) => { trdCtl(a).cash[1].end = '78.200000001'; trdCtl(a).cash[1].start = '200.000000001'; trdCtl(a).base.end = '72.560000001'; } });
+    expect(codes(sub)).toEqual([]);
+    expect(acct(sub, 'IBKR TRD STK').part1.currencies.find((c) => c.currency === 'USD')).toMatchObject({ rebuilt: '78.2', control: '78.200000001', difference: '-0.000000001', startDifference: '0', ok: true });
+    const below = run({ control: (a) => { trdCtl(a).cash[1].end = '78.204999999'; trdCtl(a).cash[1].start = '200.004999999'; trdCtl(a).base.end = '72.563999999'; } });
+    expect(codes(below)).toEqual([]); // 0.004999999 is under half a cent
+    const half = run({ control: (a) => { trdCtl(a).cash[1].end = '78.205'; trdCtl(a).cash[1].start = '200.005'; trdCtl(a).base.end = '72.564'; } });
+    expect(codes(half)).toContain('mismatch:part1_currency_balance');
+    expect(acct(half, 'IBKR TRD STK').part1.currencies.find((c) => c.currency === 'USD')).toMatchObject({ difference: '-0.005', ok: false });
+    const isaGbp = run({ control: (a) => { isaCtl(a).cash[0].end = '509.995'; isaCtl(a).base.end = '509.995'; } });
+    expect(codes(isaGbp)).toContain('mismatch:part1_currency_balance'); // half a penny in GBP
+  });
+  it('detects a broker movement missing from the report (one cent) on both checks, anchor and start of day', () => {
+    const r = run({ control: (a) => { trdCtl(a).cash[1].end = '78.21'; } });
     expect(codes(r)).toContain('mismatch:part1_currency_balance');
+    expect(acct(r, 'IBKR TRD STK').part1.currencies.find((c) => c.currency === 'USD')).toMatchObject({ difference: '-0.01', startDifference: '-0.01', ok: false });
     expect(r.status).toBe('mismatch');
   });
-  it('detects a movement the control does not reflect (an extra cash transaction)', () => {
+  it('is cumulative from the fixed anchor: sub-cent differences add up and pause once they reach half a cent', () => {
+    // Anchor 0.003 USD below the true balance: each day alone looks fine (start of day = control), but the cumulative check fails at 0.005.
+    const ok = run({ input: { anchor: { ...ANCHOR(), balances: { [PISA]: { GBP: '500' }, [PTRD]: { GBP: '10', USD: '199.996' } } } } });
+    expect(codes(ok)).toEqual([]);
+    expect(acct(ok, 'IBKR TRD STK').part1.currencies.find((c) => c.currency === 'USD')).toMatchObject({ difference: '-0.004', startDifference: '0', ok: true });
+    const bad = run({ input: { anchor: { ...ANCHOR(), balances: { [PISA]: { GBP: '500' }, [PTRD]: { GBP: '10', USD: '199.995' } } } } });
+    expect(codes(bad)).toContain('mismatch:part1_currency_balance');
+  });
+  it('detects a movement the control does not reflect (an extra cash transaction of one penny)', () => {
     const r = run({ rows: (x) => { x.trd.CashTxn!.push(cash({ AccountAlias: 'SYNTH-TRD', 'Date/Time': D, Amount: '-0.01', CurrencyPrimary: 'GBP', FXRateToBase: '1', Type: 'Other Fees', Description: 'fee' })); } });
     expect(codes(r)).toContain('mismatch:part1_currency_balance');
   });
@@ -179,12 +200,13 @@ describe('Part 4: items detected from the broker\'s records (late-posted Forex P
       expect(codes(r)).toContain('new_item:new_reconciling_item');
     }
   });
-  it('an app-approved FX quantity value replaces the earlier one; any other value is still a change (Step 4)', () => {
-    const earlier = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000001', recordedFor: D, approved: 'test' }] };
-    const fx = (discrepancy: string) => ({ kind: 'fx_quantity' as const, portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy, previous: '0.000001', reconciliationDate: D, fingerprint: 'e'.repeat(64) });
-    expect(codes(run({ input: { approved: earlier } }))).toContain('new_item:fx_quantity_changed');
-    expect(run({ input: { approved: withAppApprovals(earlier, [{ approvedAt: 't', item: fx('0') }]) } }).status).toBe('ok');
-    expect(codes(run({ input: { approved: withAppApprovals(earlier, [{ approvedAt: 't', item: fx('0.0000001') }]) } }))).toContain('new_item:fx_quantity_changed');
+  it('an app-approved FX quantity value replaces the earlier one; any other value is still a change (Step 4; material discrepancy)', () => {
+    const material = (a: CtlAccount[]) => { a.splice(0, a.length, ...MATERIAL_FX_ACCOUNTS()); };
+    const earlier = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.009', recordedFor: D, approved: 'test' }] };
+    const fx = (discrepancy: string) => ({ kind: 'fx_quantity' as const, portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy, previous: '0.009', reconciliationDate: D, fingerprint: 'e'.repeat(64) });
+    expect(codes(run({ control: material, input: { approved: earlier } }))).toEqual(['new_item:fx_quantity_changed']);
+    expect(run({ control: material, input: { approved: withAppApprovals(earlier, [{ approvedAt: 't', item: fx('0.01') }]) } }).status).toBe('ok');
+    expect(codes(run({ control: material, input: { approved: withAppApprovals(earlier, [{ approvedAt: 't', item: fx('0.0100001') }]) } }))).toEqual(['new_item:fx_quantity_changed']);
   });
   it('a late-posted line that matches no cash transaction cannot be itemised: mismatch', () => {
     const r = run({ rows: (x) => { adrFee(x); x.trd.CashTxn!.pop(); }, figures: (f) => { f[PTRD].exactCash = { GBP: '70' }; } });
@@ -198,29 +220,54 @@ describe('Part 4: items detected from the broker\'s records (late-posted Forex P
   });
 });
 
-describe('Part 3: revaluation explained exactly; the FX Balances quantity item', () => {
+describe('Part 3: revaluation to the penny in base currency; the FX Balances quantity item', () => {
   const discrepancy = (a: CtlAccount[]) => { // FX Balances quantity 0.000006021 above the Cash Report, as observed on the genuine TRD account
     const t = trdCtl(a); t.fx[1] = { ...t.fx[1], quantity: '78.200006021', value: '62.560005', unrealized: '2.560005' };
   };
   const approvedFx = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.000006021', recordedFor: '2026-03-30', approved: 'test' }] };
-  it('explains the difference by quantity discrepancy x close plus IBKR\'s stated rounding, and records it', () => {
-    const r = run({ control: discrepancy, input: { approved: approvedFx } });
-    expect(r.status).toBe('ok');
-    const t = acct(r, 'IBKR TRD STK');
-    expect(t.part3).toMatchObject({ ok: true, difference: '-0.000005', explanation: { quantityEffect: '-0.0000048168', fxValueRounding: '-0.0000001832', baseCashRounding: '0', total: '-0.000005' } });
-    expect(t.fxQuantity).toEqual([expect.objectContaining({ currency: 'USD', discrepancy: '0.000006021', effect: '-0.0000048168', approved: true, changed: false })]);
+  const material = (a: CtlAccount[]) => { a.splice(0, a.length, ...MATERIAL_FX_ACCOUNTS()); };
+  const approvedMaterial = { ...NO_ITEMS, fxQuantity: [{ portfolio: 'IBKR TRD STK', currency: 'USD', discrepancy: '0.01', recordedFor: '2026-03-30', approved: 'test' }] };
+  it('records the difference, the quantity effect and IBKR\'s stated rounding unrounded; a sub-penny discrepancy needs no approval', () => {
+    for (const approved of [approvedFx, NO_ITEMS]) {
+      const r = run({ control: discrepancy, input: { approved } });
+      expect(r.status).toBe('ok');
+      const t = acct(r, 'IBKR TRD STK');
+      expect(t.part3).toMatchObject({ ok: true, difference: '-0.000005', residual: '-0.0000001832', explanation: { quantityEffect: '-0.0000048168', fxValueRounding: '-0.0000001832', baseCashRounding: '0', total: '-0.000005' } });
+      expect(t.fxQuantity).toEqual([expect.objectContaining({ currency: 'USD', discrepancy: '0.000006021', effect: '-0.0000048168', material: false, approved: approved === approvedFx })]);
+    }
   });
-  it('any change in the discrepancy pauses, also against the previous run\'s recorded value', () => {
-    expect(codes(run({ control: discrepancy, input: { approved: approvedFx, previousFxQuantity: { 'IBKR TRD STK|USD': '0.000005521' } } }))).toEqual(['new_item:fx_quantity_changed']);
-    expect(codes(run({ input: { approved: approvedFx } }))).toEqual(['new_item:fx_quantity_changed']); // disappearing is a change too
+  it('a sub-penny change in the discrepancy is recorded as a change but does not pause (the genuine 23-12 case: 0.000006021 -> 0.000006271)', () => {
+    const changed = (a: CtlAccount[]) => { const t = trdCtl(a); t.fx[1] = { ...t.fx[1], quantity: '78.200006271', value: '62.560005', unrealized: '2.560005' }; };
+    const r = run({ control: changed, input: { approved: approvedFx } });
+    expect(codes(r)).toEqual([]);
+    expect(acct(r, 'IBKR TRD STK').fxQuantity).toEqual([expect.objectContaining({ discrepancy: '0.000006271', previous: '0.000006021', changed: true, material: false })]);
+    expect(codes(run({ input: { approved: approvedFx } }))).toEqual([]); // disappearing: nothing material left to explain
   });
-  it('a discrepancy on an account or currency without an approved item pauses', () => {
-    expect(codes(run({ control: discrepancy }))).toEqual(['new_item:fx_quantity_not_approved']);
+  it('a material discrepancy (half a penny or more in base) needs an approved item at its exact value: any change pauses, also against the previous run\'s recorded value', () => {
+    const ok = run({ control: material, input: { approved: approvedMaterial } });
+    expect(ok.status).toBe('ok');
+    expect(acct(ok, 'IBKR TRD STK').part3).toMatchObject({ ok: true, difference: '-0.008', residual: '0' });
+    expect(acct(ok, 'IBKR TRD STK').fxQuantity).toEqual([expect.objectContaining({ discrepancy: '0.01', effect: '-0.008', material: true, approved: true, changed: false })]);
+    expect(codes(run({ control: material, input: { approved: approvedMaterial, previousFxQuantity: { 'IBKR TRD STK|USD': '0.009' } } }))).toEqual(['new_item:fx_quantity_changed']);
+    expect(codes(run({ control: material, input: { approved: approvedFx } }))).toEqual(['new_item:fx_quantity_changed']);
   });
-  it('fails when IBKR\'s own identities do not hold (value, unrealised, base ending cash)', () => {
-    expect(codes(run({ control: (a) => { trdCtl(a).fx[1].value = '62.561'; trdCtl(a).fx[1].unrealized = '2.561'; } }))).toEqual(['mismatch:part3_revaluation']);
-    expect(codes(run({ control: (a) => { trdCtl(a).fx[1].unrealized = '2.560001'; } }))).toEqual(['mismatch:part3_revaluation']);
-    expect(codes(run({ control: (a) => { trdCtl(a).base.end = '72.560000001'; } }))).toEqual(['mismatch:part3_revaluation']);
+  it('a material discrepancy on an account or currency without an approved item pauses', () => {
+    expect(codes(run({ control: material }))).toEqual(['new_item:fx_quantity_not_approved']);
+  });
+  it('fails when IBKR\'s own identities do not hold to the penny (value, unrealised, base ending cash); sub-penny breaks are recorded only', () => {
+    expect(codes(run({ control: (a) => { trdCtl(a).fx[1].value = '62.57'; trdCtl(a).fx[1].unrealized = '2.57'; } }))).toEqual(['mismatch:part3_revaluation']);
+    expect(codes(run({ control: (a) => { trdCtl(a).fx[1].unrealized = '2.57'; } }))).toEqual(['mismatch:part3_revaluation']);
+    expect(codes(run({ control: (a) => { trdCtl(a).base.end = '72.565'; } }))).toEqual(['mismatch:part3_revaluation']);
+    expect(codes(run({ control: (a) => { trdCtl(a).fx[1].value = '62.561'; trdCtl(a).fx[1].unrealized = '2.561'; } }))).toEqual([]);
+    expect(codes(run({ control: (a) => { trdCtl(a).fx[1].unrealized = '2.560001'; } }))).toEqual([]);
+    expect(codes(run({ control: (a) => { trdCtl(a).base.end = '72.560000001'; } }))).toEqual([]);
+  });
+  it('sub-penny breaks that together reach half a penny fail: the overall residual is checked, not only each identity', () => {
+    // FX value 0.004 below quantity x close and base ending cash 0.004 above: each identity within half a penny, residual 0.008.
+    const r = run({ control: (a) => { trdCtl(a).fx[1].value = '62.556'; trdCtl(a).fx[1].unrealized = '2.556'; trdCtl(a).base.end = '72.564'; } });
+    expect(codes(r)).toEqual(['mismatch:part3_revaluation']);
+    expect(acct(r, 'IBKR TRD STK').part3).toMatchObject({ ok: false, difference: '0.008', residual: '0.008' });
+    expect(acct(r, 'IBKR TRD STK').part3!.identities.every((i) => i.ok)).toBe(true);
   });
   it('foreign cash without an FX Balances row cannot be valued', () => {
     const r = run({ control: (a) => { trdCtl(a).fx = [trdCtl(a).fx[0]]; } });

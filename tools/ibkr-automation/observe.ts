@@ -174,7 +174,7 @@ async function main() {
       + `${r.sinceAccepted ? `; change since accepted ${r.sinceAccepted.reconciliationDate}: ${r.sinceAccepted.change}` : ''}`
       + `${r.sincePreviousObserve ? `; since previous observe: ${r.sincePreviousObserve.change}` : ''}`);
   }
-  for (const q of record.fxQuantity ?? []) out.push(`FX Balances quantity item ${q.portfolio} ${q.currency}: ${q.discrepancy} (effect ${q.effect}; ${q.changed ? 'CHANGED' : 'unchanged'})`);
+  for (const q of record.fxQuantity ?? []) out.push(`FX Balances quantity item ${q.portfolio} ${q.currency}: ${q.discrepancy} (effect ${q.effect}; ${q.material === false ? 'under half a penny, recorded only' : q.changed ? 'CHANGED' : 'unchanged'})`);
   for (const i of record.reconciliation?.issues ?? []) out.push(`  issue ${i.severity} ${i.code}${i.portfolio ? ` (${i.portfolio})` : ''}: ${i.message}`);
   if (record.stop) out.push(`Stop: ${record.stop.code}: ${record.stop.message}`);
   if (record.dataFingerprint) out.push(`Data fingerprint: ${record.dataFingerprint.unchanged === true ? 'unchanged during the attempt' : record.dataFingerprint.unchanged === false ? 'CHANGED during the attempt' : 'not taken'}`);

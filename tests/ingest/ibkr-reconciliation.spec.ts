@@ -110,7 +110,9 @@ describe('projected reconciliation (before any write)', () => {
   });
   it('uses the approved IBKR items by default: on this synthetic data they are not explained, so it is a mismatch', async () => {
     const out = await projectedIbkrReconciliation({ ...req(), approved: undefined });
-    expect(out.reconciliation!.issues.map((i) => i.code).sort()).toEqual(['fx_quantity_changed', 'part2_base_cash']);
+    // The approved TRD FX quantity value (0.000006021) differs from this data's 0, but its effect is under half a penny: recorded, not paused (2026-12-23).
+    expect(out.reconciliation!.issues.map((i) => i.code).sort()).toEqual(['part2_base_cash']);
+    expect(out.reconciliation!.accounts.find((a) => a.portfolio === 'IBKR TRD STK')!.fxQuantity).toEqual([expect.objectContaining({ previous: '0.000006021', changed: true, material: false })]);
   });
   it('stops, reconciling nothing, on an invalid control report or a v2 report that cannot be planned', async () => {
     const wrong = await projectedIbkrReconciliation(req({ controlBytes: Buffer.from('"BOF","x","HoldingsHub Export v2","5","2026-03-31","2026-03-31","2026-04-01;09:00:00","1","1"\n"EOF"') }));
