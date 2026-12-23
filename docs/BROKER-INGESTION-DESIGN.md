@@ -1404,3 +1404,32 @@ No wider application redesign. Step 4's functional design (pause handling, held-
   2. Take a production backup (Phase 1) and copy it to DEV for the real rehearsal (Phase 2).
 
   Production data-preparation scripts are written only from those facts.
+
+**Production rehearsal (approved, 23-12-2026; production and DEV's own database untouched).**
+- *Evidence collected by the owner.*
+  - Read-only check and backup, through psql and pg_dump on CT 225 (PostgreSQL client 17, matching the server's 17.4).
+  - The database password was reset and is kept in 1Password; nothing depended on it.
+- *Facts.*
+  - Production had 1,875 transactions. The 1,792 aligned on 25-09 are unchanged, apart from the deliberate HCMC note.
+  - 28 IBKR ISA rows came from the Power Query (28-09 to 04-11), and 55 Trading 212 ISA rows exist on production only.
+  - Migration history: 13 rows, as expected.
+  - After the pre-C15 correction, production's IBKR rows are content-identical to DEV's. The catch-up is 39 rows (05-11 to 22-12).
+- *Format constraint found.* The native import accepts only Export v2 reports. DEV's historical adoption used the original-format archives, so production cannot repeat it.
+  - The rolling v2 report (25-12-2025 to 22-12-2026) adopts every row in its period and inserts the catch-up rows.
+  - Automation never adopts, so the catch-up is one manual Import page confirm: observe retrieves the report, then the owner previews and confirms it.
+  - IBKR rows before 23-12-2025 stay without source keys on production (220 ISA, 125 TRD). This is duplicate-safe: a later report adopts matching rows and sends anything else to review, never inserting it.
+- *Production data scripts* (generated from the backup by `deploy/broker-ingestion/prod-data/gen_prod_data.py` into the protected evidence store, not Git; delivered to CT 225 through PVE-Home):
+  - the pre-C15 correction and its reverse;
+  - the IBKR portfolio setup (`broker_account_ref` from the account number in the portfolio name, baseline 25-09-2026).
+
+  Each is atomic and pure ASCII. It requires production's IBKR data to be exactly as rehearsed, and proves that nothing else changes.
+- *Result.* `rehearsal/end-to-end.sh` passed every check on a fresh restore (the full list is in the kit README).
+- *New production settings.*
+  - `HOLDINGSHUB_REPORT_STORE` in the app's env file (needed by the broker import page).
+  - The automation configuration and credentials under `~/.config/holdingshub-prod`.
+- *Runbook.* `deploy/broker-ingestion/RUNBOOK.md`.
+- *Decisions for the owner.*
+  1. Approve the pre-C15 correction on production (Essential).
+  2. Approve the deployment and its window.
+
+  Recorded separately (not in scope): keys for IBKR rows before 23-12-2025 (Desirable); the DEV-only HITI/XOS split corrections; production's four functions stored with Windows line endings (cosmetic).

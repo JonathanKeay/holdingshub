@@ -15,6 +15,9 @@ Rules for every production step:
 | `migrations/gen_apply.py`, `cli-statements.json`, `SHA256SUMS` | How the apply scripts are generated, and their checksums | No |
 | `rehearsal/stack.sh` | Separate rehearsal Supabase stack on DEV (ports 554xx), restore and migrate | DEV rehearsal stack only |
 | `rollback/changes-since.sql` | Read-only list of everything changed since a backup, before any restore | No (one SELECT) |
+| `prod-data/gen_prod_data.py` | Generates production's data preparation (pre-C15 correction, its reverse, IBKR portfolio setup) from the restored backup **into the protected evidence store, never into Git** (the scripts hold production row ids and checksums). Delivered to CT 225 through PVE-Home. | Generated scripts: yes (production data) |
+| `rehearsal/import.ts`, `snapshot.ts`, `end-to-end.sh` | Rehearsal drivers: the Import page's server calls, the app's accounting snapshot, the whole production sequence on a fresh restore | DEV rehearsal stack only |
+| **`RUNBOOK.md`** | **The production deployment, step by step, with expected results and rollback** | Guidance |
 
 All SQL meant for production is pure ASCII. The Supabase dashboard SQL editor once altered
 pasted non-ASCII text (25-09-2026). The migration statements are therefore embedded as
@@ -138,61 +141,47 @@ Tested on 23-12-2026 with the DEV backup of 16-12-2026 as a stand-in:
   Windows line endings are harmless.
 - The old-code database check passed.
 
-## Phase 3: production change window (the owner runs; Claude guides each step)
+## Phase 3: production change window
 
-1. Announce the window. Stop the app and the price streamer
-   (`sudo systemctl stop holdingshub-prod holdingshub-prices`), so nothing changes during it.
-2. Take a fresh backup (Phase 1). Re-run `prod-check.sql`; it must equal the Phase 0
-   results, apart from anything explained.
-3. Run the six `migrations/apply-*.sql` scripts in order in the SQL editor. Check each
-   result line against its header before running the next.
-4. Re-run `prod-check.sql`; history, objects and functions must equal the rehearsal's
-   post-migration results.
-5. Run the rehearsed data-preparation scripts, one approval each.
-6. **Code.**
-   - `git fetch`, then `git checkout` the deployment commit.
-   - `npm run build` with the production env. No `npm ci`: `package.json` and the lock file
-     are unchanged since bca5119.
-   - Keep a copy of the previous `.next` for rollback.
-   - `sudo systemctl start holdingshub-prod holdingshub-prices`.
-   - Smoke check: log in, Import page, manual import preview.
-7. **Automation configuration** on the production host only (owner-only files; never copied
-   from DEV by a script):
-   - `~/.config/holdingshub-prod/ibkr-automation.json`, containing:
-     - `"environment": "PROD"`;
-     - `envFile`;
-     - `expectedDbHost` (`<project-ref>.supabase.co`);
-     - `stateDir`, `fetchDir`;
-     - `ownerUserId`, the two IBKR `portfolios`;
-     - `"autoConfirm": true`, `"holdNewRows": true`, `"dailySuccess": true`.
-   - The env file (600) holds `SUPABASE_URL`, `SUPABASE_SERVICE_ROLE_KEY` and
-     `HOLDINGSHUB_REPORT_STORE`.
-   - Credentials are set by running the scripts with
-     `HOLDINGSHUB_CONFIG_DIR=$HOME/.config/holdingshub-prod`:
-     - `tools/broker-retrieval/set-ibkr-flex-credentials.sh` (Flex token and query ids,
-       including `IBKR_FLEX_TOKEN_EXPIRES`);
-     - `tools/notify/set-pushover-credentials.sh`.
+**See `RUNBOOK.md`.** It replaces the outline that was here; it was written from the rehearsal
+on the real production backup.
 
-   See `tools/ibkr-automation/README.md`, "Production mode".
-8. `tools/ibkr-automation/systemd/install.sh --prod`. It installs the units with the
-   production settings folder and "(PROD)" labels, and enables no timer.
-9. **Observe run, then one supervised attempt.**
-   - `HOLDINGSHUB_CONFIG_DIR=~/.config/holdingshub-prod npx tsx tools/ibkr-automation/observe.ts`;
-     the database fingerprint must be unchanged.
-   - Then one `run.ts --auto` attempt. The first insertion is held; review it, release it
-     (`--release-hold`) and verify it.
-10. **Single scheduler.** On DEV:
-    - `systemctl --user disable --now holdingshub-ibkr-auto.timer holdingshub-ibkr-health.timer`;
-    - remove `autoConfirm` from `~/.config/holdingshub-dev/ibkr-automation.json`;
-    - confirm no DEV job is running (no active `holdingshub-ibkr-*` unit, job lock free).
+## Rehearsal on the production backup (23-12-2026)
 
-    Only then enable the production timers:
-    - `loginctl enable-linger` if not already set;
-    - `systemctl --user enable --now holdingshub-ibkr-auto.timer holdingshub-ibkr-health.timer`.
+Backup `prod-20261223T150023Z.dump` (sha256 `69c31ce5…`), restored on the rehearsal stack.
+`rehearsal/end-to-end.sh` passed every check; evidence is in the protected store
+(`prod-deploy/rehearsal/`).
 
-    Watch the first scheduled runs. Messages are titled "HoldingsHub PROD".
-11. Remove `holdNewRows` after the first production insertion has been released and verified.
-    Daily success messages stay on until the owner approves switching them off.
+- **Faithful copy.** The restored copy equals production's own check in every section.
+- **Facts.** Production had 1,875 transactions: the 1,792 aligned on 25-09, plus 28 IBKR ISA
+  rows (Power Query, 28-09 to 04-11) and 55 Trading 212 ISA rows.
+  - After the pre-C15 correction, **every IBKR row is content-identical to DEV's**.
+  - DEV has 39 newer IBKR rows (05-11 to 22-12).
+  - Trading 212 TRD differs from DEV by the deliberate HCMC note and two DEV-only split
+    corrections (HITI, XOS), which are left as they are.
+- **Migrations.** All six were applied and recorded as the CLI does. The schema equals DEV's,
+  except what production already has today: history row `100025`, and four older functions
+  stored with Windows line endings. Transactions were byte-identical.
+- **Pre-C15 correction (Essential).**
+  - Without it, 34 FXM rows went to review and the catch-up import was held.
+  - With it, exactly 142 IBKR rows changed, one field each.
+  - The reverse restored every row byte-identically.
+- **Catch-up import** (the rolling report to 22-12, through the Import page's own server code):
+  - SNDK created (USD);
+  - 141 adopted, 39 new, 2 deferred, 0 review;
+  - complete, with the read-back verified.
+  - Production's IBKR data then equals DEV's: all 525 rows, every source key, holdings, cost,
+    realised figures and cash.
+  - All 1,389 non-IBKR rows were byte-identical to the backup, and no existing row changed
+    beyond the correction.
+- **Duplicate prevention.** Five overlapping reports previewed as "already imported", with no
+  new rows. Re-importing recorded "nothing new". The old-format report was refused.
+- **Reconciliation.** The automation's observe check passed every gate: projected
+  reconciliation OK as at 22-12, residuals equal to DEV's, and "nothing new" would be recorded.
+  The fixed reconciliation start of 16-12 is valid for production.
+- **Compatibility.** Production's current code (`bca5119`) computes identical figures on the
+  migrated database, and can add, edit and delete transactions, so a code-only rollback is safe.
+- **Python 3.10** (production's version): the fetcher and notifier pass their full test suites.
 
 ## Rollback (least disruptive first; never discard data silently)
 
