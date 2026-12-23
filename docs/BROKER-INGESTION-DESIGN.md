@@ -1323,7 +1323,7 @@ No wider application redesign. Step 4's functional design (pause handling, held-
 - *Rollback never silently discards transactions.* The change window is kept closed to other writes (app and price streamer stopped from the backup until verification). Before any restore, the live database is compared with the backup and every transaction, transfer, import run and decision created or changed since the backup is exported and listed; a restore proceeds only with the owner's explicit decision on that list, and the listed rows are re-applied or re-imported afterwards.
 - *Single scheduler.* Before production scheduling is activated, the DEV timers are disabled, `autoConfirm` is removed from the DEV configuration, and it is verified that no DEV attempt or health check is still running (job lock free, no active unit).
 - *Environment label (promoted from Desirable).* Automation notifications carry a simple DEV or PROD identifier.
-- *Open DEV prerequisite.* The supervised first genuine insertion on DEV (hold, review, release) remains before Step 7 acceptance and production.
+- *Open DEV prerequisite.* The supervised first genuine insertion on DEV (hold, review, release) remains before Step 7 acceptance and production. **Done 23-12-2026; see Step 7 below.**
 
 **Reconciliation standard revised (owner, 2026-12-23).** In development and testing on DEV; not committed; automation stays paused until the owner accepts the results.
 - *Trigger.* The 23-12-2026 13:00 attempt (D = 22-12) paused on `reconciliation_mismatch`, with nothing imported. The ISA Part 1 differences were USD +0.00000001 and GBP −0.000000005, and the TRD FX Balances quantity discrepancy changed by 0.00000025 (0.000006021 to 0.000006271). All of these are IBKR's own published precision (conversion legs to 8 decimals, Forex P/L and FX Balances quantities to 6, Cash Report to 9), not missing or wrong transactions.
@@ -1352,4 +1352,28 @@ No wider application redesign. Step 4's functional design (pause handling, held-
 - **Exact:** share quantities, individual transaction details and duplicate prevention.
 - **Recorded, never a reason to pause:** full unrounded differences are kept for diagnosis. Sub-penny broker rounding is never a reason to pause, and a broker's internal rounding conventions are not reverse-engineered unless a material difference requires it.
 - **Material differences still pause:** a difference of half a penny or cent or more stops or pauses as before. Balances are reconciled cumulatively, never rebased daily, so small differences cannot be hidden. Approved-item, import and recovery safeguards are kept.
+
+**Step 7: DEV operational acceptance (ACCEPTED by the owner, 2026-12-23).** IBKR automation is accepted on DEV. Production is untouched.
+- *Operational acceptance items (Step 6).*
+  1. Token expiry recorded (2027-11-15), on 22-12.
+  2. Linger enabled, on 22-12.
+  3. DEV schedule enabled, at 19:28 UK on 22-12.
+  4. Scheduled runs observed: skips, health check, and a genuine reconciliation pause on 23-12 that was correctly handled.
+  5. Supervised first genuine insertion, below.
+- *Pause and resolution.* The 13:00 attempt on 23-12 paused on IBKR sub-penny precision, with nothing imported. The reconciliation standard was revised by the owner (commit 87f55ca). The owner then resumed in the app (decision 944eef88, 13:40 UK).
+- *First genuine automatic insertion (owner-approved).*
+  - **Held:** attempt bb4cc03b passed all 11 checks and was held with 3 new rows (v2 `2e6572fb1fd2…`, control `11889e662ae6…`, plan `1292290a5a0f…`). The owner reviewed the rows against the IBKR source lines.
+  - **Released:** the release (attempt 12e99cb3) committed run 7b8fc256 (3 inserted, 0 adopted). The binding reconciliation is OK as at 22-12 and equal to the projection. No in-flight record or hold remains.
+  - **Rows:**
+    - TRD BUY 1 SNDK: 86 USD + 0.34916025 USD commission = £67.48618619;
+    - ISA META dividend 9.98 USD: £7.799869;
+    - ISA META withholding −1.50 USD: −£1.172325.
+  - **Verified:**
+    - transactions 1,856 → 1,859, with the original 1,856 unchanged (same checksum);
+    - SNDK 14 = IBKR, and all holdings equal (3/3, 16/16);
+    - the two FXM rows for 22-12 are still deferred (not final);
+    - a further attempt (0e4d0739) skipped, with no run and no rows;
+    - evidence in the DEV evidence store, `migrations/step6-automation/first-insertion-2026-12-23/`.
+- *Configuration after acceptance (owner-approved).* `holdNewRows` removed: valid new transactions now import automatically. `autoConfirm` and `dailySuccess` stay on during supervision. The previous configuration is saved in the evidence store.
+- *Next.* Production deployment per the accepted plan above (every production action separately approved).
 
