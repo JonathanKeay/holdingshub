@@ -1,4 +1,4 @@
-# IBKR automation — observe mode and auto mode (DEV)
+# IBKR automation — observe mode and auto mode (DEV; production mode prepared)
 
 Auto mode (Step 5) is described at the end. It is not scheduled and is not enabled in the
 configuration.
@@ -105,3 +105,41 @@ npx tsx tools/ibkr-automation/run.ts --auto --release-hold V2_SHA256 --plan PLAN
 The release uses exactly the held stored reports (no new retrieval) and imports only if the plan is
 still exactly the approved one (otherwise `hold_plan_changed`, nothing imported). `--clear-hold`
 discards a hold instead. Afterwards, remove `"holdNewRows"` from the configuration.
+
+## Production mode (prepared 2026-12-23; not yet used)
+
+The same tools run on the production host only with an explicit production configuration. DEV
+behaviour is unchanged. The rules are in `environment.ts`, and they are unit-tested.
+
+- **Settings folder.** `HOLDINGSHUB_CONFIG_DIR` (absolute) replaces `~/.config/holdingshub-dev` for:
+  - the automation configuration;
+  - the Flex token and query files;
+  - the Pushover credentials;
+  - both credential scripts.
+
+  `install.sh --prod` sets it to `~/.config/holdingshub-prod` in the units. A relative value is refused.
+- **Configuration** (`~/.config/holdingshub-prod/ibkr-automation.json`, 600). The DEV fields are
+  `ownerUserId`, `portfolios` (production's ids), `stateDir`, `autoConfirm`, `holdNewRows` and
+  `dailySuccess`. Production adds:
+  - `"environment": "PROD"`;
+  - `"envFile"`: the absolute path of an owner-only (600) env file holding `SUPABASE_URL`,
+    `SUPABASE_SERVICE_ROLE_KEY` and `HOLDINGSHUB_REPORT_STORE`;
+  - `"expectedDbHost"`: the exact host of the production database (e.g. `<project-ref>.supabase.co`);
+  - optionally `"fetchDir"`: an owner-only folder with `v2/` and `control/` subfolders, where the fetcher
+    saves reports before they are stored (the default is the DEV evidence store path).
+- **Refused:**
+  - a URL that is not https;
+  - any other host, including a similar-looking one;
+  - a DEV host;
+  - a missing key or report store;
+  - an env file that is not owner-only;
+  - production settings in a DEV configuration;
+  - the repository's `.env.local` used as a production env file.
+
+  Values are never printed.
+- **Notifications** carry the environment in the title: "HoldingsHub DEV" or "HoldingsHub PROD"
+  (`pushover_notify.py --env`). The catalogue messages are unchanged.
+- **Units.** `install.sh --prod` installs the same units plus drop-ins (settings folder, "(PROD)" labels).
+  It is refused on `holdingshub-dev`, and a DEV install is refused on `holdingshub-prod`. It never
+  enables a timer. **Only one environment runs the schedule:** disable the DEV timers first.
+- **Deployment** steps, checks and rollback: `deploy/broker-ingestion/README.md`.

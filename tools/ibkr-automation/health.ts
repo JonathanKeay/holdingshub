@@ -1,5 +1,5 @@
 // IBKR automation daily health check and crash notifier (broker ingestion
-// step 4, Step 6; docs/BROKER-INGESTION-DESIGN.md §17). DEV only. Read-only
+// step 4, Step 6; docs/BROKER-INGESTION-DESIGN.md §17). DEV, or PROD with an explicit PROD configuration. Read-only
 // towards the database and the report store; writes only its own owner-only
 // state file (health-state.json) and log line.
 //
@@ -23,14 +23,12 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- a command-line tool reading JSON configuration and its own records */
 import { existsSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
-import os from 'node:os';
 import path from 'node:path';
 import {
-  EXIT, DEFAULT_CONFIG, REPO, arg, refuse, ownerOnlyDir, ownerOnlyFile, loadConfig, devEnv, appendLine, takeJobLock, readOwnerJson, writeOwnerJson,
+  EXIT, DEFAULT_CONFIG, REPO, arg, refuse, ownerOnlyDir, ownerOnlyFile, loadConfig, targetEnv, settingsDir, appendLine, takeJobLock, readOwnerJson, writeOwnerJson,
 } from './common';
 
 const NOTIFIER = path.join(REPO, 'tools/notify/pushover_notify.py');
-const DEFAULT_FLEX_ENV = path.join(os.homedir(), '.config/holdingshub-dev/ibkr-flex-queries.env');
 const LOCK_WAIT_S = 50 * 60;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -77,7 +75,7 @@ async function main() {
   function send(event: string, extra: string[], timing: 'prompt' | 'final' = 'prompt'): string {
     const d = S.notifyDecision(state.notified, event, timing, { day: today, finalAttempt: true, dailySuccess: false });
     if (!d.send) return `${event}: not sent (${d.reason})`;
-    const r = spawnSync('python3', ['-I', NOTIFIER, event, ...extra, '--json', ...(dryNotify ? ['--dry-run'] : [])], { encoding: 'utf8', timeout: 120_000 });
+    const r = spawnSync('python3', ['-I', NOTIFIER, event, ...extra, '--env', config.environment, '--json', ...(dryNotify ? ['--dry-run'] : [])], { encoding: 'utf8', timeout: 120_000 });
     const last = (r.stdout ?? '').trim().split('\n').pop() ?? '';
     let ok = false;
     try { ok = JSON.parse(last)?.ok === true; } catch { ok = false; }
@@ -96,8 +94,8 @@ async function main() {
   }
 
   // ---- daily health
-  const env = devEnv();
-  if (!env.store) refuse('HOLDINGSHUB_REPORT_STORE is not set in .env.local.');
+  const env = targetEnv(config);
+  if (!env.store) refuse(`HOLDINGSHUB_REPORT_STORE is not set in ${env.envFile}.`);
   const { createClient } = await import('@supabase/supabase-js');
   const { readOnlyClient } = await import('../../src/lib/ingest/ibkrImport');
   const { readAutomationStatus } = await import('../../src/lib/ingest/reportStore');
@@ -124,7 +122,7 @@ async function main() {
   const unbound = (await unboundAutomatedRuns(ro, owner, 'IBKR')).length;
   const jobState = readOwnerJson(path.join(stateDir, 'auto-state.json'));
   const holdPending = !!jobState?.hold;
-  const expires = tokenOverride ?? tokenExpiry(arg('flex-env') ?? DEFAULT_FLEX_ENV);
+  const expires = tokenOverride ?? tokenExpiry(arg('flex-env') ?? path.join(settingsDir(), 'ibkr-flex-queries.env'));
   const token = S.tokenStatus(expires, today, state.warned30For);
   const recentCrash = state.crashes.some((t) => Date.parse(t) > asOf.getTime() - 7 * 86_400_000);
 

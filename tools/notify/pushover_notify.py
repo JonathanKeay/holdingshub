@@ -12,7 +12,7 @@ Usage:
   --dry-run  print the message that would be sent; no credentials needed, nothing sent.
   --json     the last line of stdout is one JSON object (no secrets).
 
-Credentials: ~/.config/holdingshub-dev/pushover.env (owner-only, 600), written by
+Credentials: $HOLDINGSHUB_CONFIG_DIR/pushover.env (default folder ~/.config/holdingshub-dev; owner-only, 600), written by
 set-pushover-credentials.sh in your own terminal. Sent only over HTTPS to api.pushover.net.
 
 Exit codes: 0 sent (or dry run), 75 temporary failure after retries (network, HTTP 5xx/429),
@@ -20,7 +20,17 @@ Exit codes: 0 sent (or dry run), 75 temporary failure after retries (network, HT
 """
 import json, os, re, stat, sys, time, urllib.error, urllib.parse, urllib.request
 
-CRED = os.path.expanduser("~/.config/holdingshub-dev/pushover.env")
+def _conf_dir():
+    """Owner-only settings folder: HOLDINGSHUB_CONFIG_DIR (absolute; production sets it), else ~/.config/holdingshub-dev."""
+    v = os.environ.get("HOLDINGSHUB_CONFIG_DIR")
+    if v is None or v == "":
+        return os.path.expanduser("~/.config/holdingshub-dev")
+    return v if os.path.isabs(v) else None
+
+
+_CONF = _conf_dir()
+CRED = os.path.join(_CONF, "pushover.env") if _CONF else None
+ENVIRONMENTS = ("DEV", "PROD")  # shown in the message title, so DEV and production messages can be told apart
 API_URL = "https://api.pushover.net/1/messages.json"
 TITLE = "HoldingsHub"
 BROKERS = ("IBKR", "T212")
@@ -103,7 +113,17 @@ def render(event, broker=None, date=None, days=None):
     return template.format(broker=broker, date=date, days=days)
 
 
+def title_for(env):
+    if env is None:
+        return TITLE
+    if env not in ENVIRONMENTS:
+        raise NotifyError("permanent", "bad_arguments", f"Environment must be one of {', '.join(ENVIRONMENTS)}.")
+    return f"{TITLE} {env}"
+
+
 def load_creds():
+    if CRED is None:
+        raise NotifyError("permanent", "config_dir", "HOLDINGSHUB_CONFIG_DIR must be an absolute path.")
     try:
         st = os.stat(CRED)
     except FileNotFoundError:
@@ -123,10 +143,10 @@ def load_creds():
     return tok, user
 
 
-def post_once(tok, user, message):
+def post_once(tok, user, message, title=TITLE):
     if urllib.parse.urlparse(API_URL).scheme != "https" or urllib.parse.urlparse(API_URL).hostname != "api.pushover.net":
         raise NotifyError("permanent", "unsafe_url", "Refusing to send credentials anywhere but https://api.pushover.net.")
-    data = urllib.parse.urlencode({"token": tok, "user": user, "title": TITLE, "message": message}).encode()
+    data = urllib.parse.urlencode({"token": tok, "user": user, "title": title, "message": message}).encode()
     req = urllib.request.Request(API_URL, data=data, headers={"User-Agent": "holdingshub-notify/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=30) as r:
@@ -142,11 +162,11 @@ def post_once(tok, user, message):
     return body.get("request", "")
 
 
-def send(message, sleep=time.sleep, log=print):
+def send(message, sleep=time.sleep, log=print, title=TITLE):
     tok, user = load_creds()
     for i in range(ATTEMPTS):
         try:
-            return post_once(tok, user, message)
+            return post_once(tok, user, message, title)
         except NotifyError as e:
             if e.kind != "temporary" or i == ATTEMPTS - 1:
                 raise
@@ -157,7 +177,7 @@ def send(message, sleep=time.sleep, log=print):
 def run(argv, sleep=time.sleep, log=print):
     args = list(argv)
     opts = {"broker": None, "date": None, "days": None}
-    event, dry, want_json = None, False, False
+    event, dry, want_json, env = None, False, False, None
     try:
         while args:
             a = args.pop(0)
@@ -170,6 +190,8 @@ def run(argv, sleep=time.sleep, log=print):
                         raise NotifyError("permanent", "bad_arguments", "Days must be a whole number from 0 to 400.")
                     v = int(v)
                 opts[a[2:]] = v
+            elif a == "--env" and args:
+                env = args.pop(0)
             elif a == "--dry-run":
                 dry = True
             elif a == "--json":
@@ -177,13 +199,14 @@ def run(argv, sleep=time.sleep, log=print):
             elif event is None and not a.startswith("-"):
                 event = a
             else:
-                raise NotifyError("permanent", "usage", "Usage: pushover_notify.py EVENT [--broker B] [--date D] [--days N] [--dry-run] [--json]")
+                raise NotifyError("permanent", "usage", "Usage: pushover_notify.py EVENT [--broker B] [--date D] [--days N] [--env DEV|PROD] [--dry-run] [--json]")
         if event is None:
             raise NotifyError("permanent", "usage", "No event given. Use --list.")
         message = render(event, **opts)
+        title = title_for(env)
         if dry:
-            return EXIT_OK, {"ok": True, "event": event, "sent": False, "message": message}, want_json
-        request_id = send(message, sleep=sleep, log=log)
+            return EXIT_OK, {"ok": True, "event": event, "sent": False, "title": title, "message": message}, want_json
+        request_id = send(message, sleep=sleep, log=log, title=title)
         return EXIT_OK, {"ok": True, "event": event, "sent": True, "request": request_id}, want_json
     except NotifyError as e:
         return (EXIT_TEMPORARY if e.kind == "temporary" else EXIT_PERMANENT), \

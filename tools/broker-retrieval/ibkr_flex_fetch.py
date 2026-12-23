@@ -36,7 +36,9 @@ import hashlib, json, os, stat, sys, time, urllib.error, urllib.parse, urllib.re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
-CONF_DIR = os.path.expanduser("~/.config/holdingshub-dev")
+# Owner-only settings folder: HOLDINGSHUB_CONFIG_DIR (absolute; production sets it), else ~/.config/holdingshub-dev.
+CONF_DIR = os.environ.get("HOLDINGSHUB_CONFIG_DIR") or os.path.expanduser("~/.config/holdingshub-dev")
+CONF_DIR_OK = os.path.isabs(CONF_DIR)  # a relative folder is refused when the credentials are read
 CRED = os.path.join(CONF_DIR, "ibkr-flex.env")
 QUERIES = os.path.join(CONF_DIR, "ibkr-flex-queries.env")
 EVIDENCE_DIR = os.path.expanduser("~/holdingshub-evidence/reports/ibkr-flex")
@@ -95,6 +97,8 @@ def read_owner_only(path, missing_msg):
 
 def load_creds(role):
     """Token from ibkr-flex.env; query id from it (feasibility) or from ibkr-flex-queries.env (role)."""
+    if not CONF_DIR_OK:
+        raise perm("config_dir", "HOLDINGSHUB_CONFIG_DIR must be an absolute path.")
     vals = read_owner_only(CRED, f"No credentials file at {CRED}. Run set-ibkr-flex-credentials.sh first.")
     tok = vals.get("IBKR_FLEX_TOKEN", "")
     if not tok:

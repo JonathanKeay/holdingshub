@@ -1,5 +1,5 @@
 // IBKR automation, AUTO mode job (broker ingestion step 4, Steps 5 and 6;
-// docs/BROKER-INGESTION-DESIGN.md §17). DEV only. Scheduled by the systemd
+// docs/BROKER-INGESTION-DESIGN.md §17). DEV, or PROD with an explicit PROD configuration. Scheduled by the systemd
 // user units in tools/ibkr-automation/systemd/ (enabled only with approval).
 //
 // One attempt:
@@ -51,7 +51,7 @@ import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import {
-  EXIT, DEFAULT_CONFIG, REPO, arg, refuse, ownerOnlyDir, loadConfig, devEnv, sha256, writeOnce, appendLine, fetchRole, previousObserve, stamp,
+  EXIT, DEFAULT_CONFIG, REPO, arg, refuse, ownerOnlyDir, loadConfig, targetEnv, sha256, writeOnce, appendLine, fetchRole, previousObserve, stamp,
   takeJobLock, readOwnerJson, writeOwnerJson,
 } from './common';
 
@@ -88,8 +88,8 @@ async function main() {
   if (clearHold && releaseSha) refuse('--clear-hold and --release-hold cannot be combined.');
   const releasing = releaseSha !== undefined;
 
-  const env = devEnv();
-  if (!env.store) refuse('HOLDINGSHUB_REPORT_STORE is not set in .env.local.');
+  const env = targetEnv(config);
+  if (!env.store) refuse(`HOLDINGSHUB_REPORT_STORE is not set in ${env.envFile}.`);
   process.env.NEXT_PUBLIC_SUPABASE_URL = 'http://placeholder.invalid';
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'placeholder';
   process.env.SUPABASE_URL = 'http://placeholder.invalid';
@@ -141,7 +141,7 @@ async function main() {
     const day = ukDate(new Date());
     const d = notifyDecision(state.notified, n.event, n.timing, { day, finalAttempt, dailySuccess: config.dailySuccess });
     if (!d.send) return `not sent (${d.reason})`;
-    const args = ['-I', NOTIFIER, n.event, '--broker', 'IBKR', ...(n.event === 'daily_success' && date ? ['--date', date] : []), '--json', ...(dryNotify ? ['--dry-run'] : [])];
+    const args = ['-I', NOTIFIER, n.event, '--broker', 'IBKR', ...(n.event === 'daily_success' && date ? ['--date', date] : []), '--env', config.environment, '--json', ...(dryNotify ? ['--dry-run'] : [])];
     const r = spawnSync('python3', args, { encoding: 'utf8', timeout: 120_000 });
     const last = (r.stdout ?? '').trim().split('\n').pop() ?? '';
     let ok = false;
@@ -240,7 +240,7 @@ async function main() {
     }
   }
   for (const role of (releasing ? [] : ['v2', 'control'] as const)) {
-    const r = fetchRole(role);
+    const r = fetchRole(role, config.fetchDir);
     if (r.ok === false) { retrievalFailure = { role, kind: r.kind, code: r.code, message: r.message }; break; }
     const bytes = new Uint8Array(readFileSync(r.path));
     if (sha256(bytes) !== r.sha256) { retrievalFailure = { role, kind: 'permanent', code: 'fetched_file_changed', message: 'The saved report does not match the fetcher\'s SHA-256.' }; break; }

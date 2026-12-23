@@ -1,5 +1,5 @@
 // IBKR automation, OBSERVE mode runner (broker ingestion step 4, Step 3;
-// docs/BROKER-INGESTION-DESIGN.md §17). DEV only. Makes NO database change.
+// docs/BROKER-INGESTION-DESIGN.md §17). DEV, or PROD with an explicit PROD configuration. Makes NO database change.
 //
 // One attempt:
 //   live:   retrieves the v2 and the control report with the accepted fetcher
@@ -22,12 +22,14 @@
 //   npx tsx tools/ibkr-automation/observe.ts --v2 FILE --control FILE [--config FILE] [--state-dir DIR]
 //
 // Configuration (owner-only file outside Git, default
-// ~/.config/holdingshub-dev/ibkr-automation.json):
+// $HOLDINGSHUB_CONFIG_DIR/ibkr-automation.json, folder default ~/.config/holdingshub-dev):
 //   { "ownerUserId": "<uuid>", "portfolios": [{ "id": "<uuid>", "importName": "IBKR ISA STK" }, ...],
 //     "stateDir": "/absolute/owner-only/folder" }
-// Connection and report store: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY and
-// HOLDINGSHUB_REPORT_STORE from .env.local; the host must be the local DEV
-// stack. Values are never printed.
+// plus, for production only, "environment": "PROD", "envFile" and
+// "expectedDbHost" (environment.ts). Connection and report store:
+// SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY and HOLDINGSHUB_REPORT_STORE from
+// .env.local (DEV: the local DEV stack only) or the named env file (PROD:
+// exactly the expected host). Values are never printed.
 //
 // --final-attempt marks the day's last scheduled attempt (a failure is then
 // shown in the app at once; otherwise only once the UK day has passed).
@@ -41,7 +43,7 @@ import { readFileSync, mkdirSync, existsSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import {
-  EXIT, DEFAULT_CONFIG, arg, refuse, ownerOnlyDir, loadConfig, devEnv, sha256, writeOnce, appendLine, fetchRole, previousObserve, stamp,
+  EXIT, DEFAULT_CONFIG, arg, refuse, ownerOnlyDir, loadConfig, targetEnv, sha256, writeOnce, appendLine, fetchRole, previousObserve, stamp,
 } from './common';
 
 async function main() {
@@ -58,7 +60,7 @@ async function main() {
 
   // Module-level clients elsewhere in the app get unusable placeholders: the
   // only database access is the read-only client inside the library.
-  const env = devEnv();
+  const env = targetEnv(config);
   process.env.NEXT_PUBLIC_SUPABASE_URL = 'http://placeholder.invalid';
   process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = 'placeholder';
   process.env.SUPABASE_URL = 'http://placeholder.invalid';
@@ -67,7 +69,7 @@ async function main() {
   const { observeIbkr, maskAccountNumbers, OBSERVE_NOTICE } = await import('../../src/lib/ingest/ibkrObserve');
   const { storeReport, writeLatestRetrieved, readAutomationStatus, writeAutomationStatus } = await import('../../src/lib/ingest/reportStore');
   const storeOpts = { root: env.store };
-  if (!replay && !env.store) refuse('HOLDINGSHUB_REPORT_STORE is not set in .env.local.');
+  if (!replay && !env.store) refuse(`HOLDINGSHUB_REPORT_STORE is not set in ${env.envFile}.`);
 
   const attemptId = randomUUID();
   const startedAt = new Date();
@@ -85,7 +87,7 @@ async function main() {
     }
   } else {
     for (const role of ['v2', 'control'] as const) {
-      const r = fetchRole(role);
+      const r = fetchRole(role, config.fetchDir);
       if (r.ok === false) { retrievalFailure = { role, kind: r.kind, code: r.code, message: r.message }; break; }
       const bytes = new Uint8Array(readFileSync(r.path));
       if (sha256(bytes) !== r.sha256) { retrievalFailure = { role, kind: 'permanent', code: 'fetched_file_changed', message: 'The saved report does not match the fetcher\'s SHA-256.' }; break; }

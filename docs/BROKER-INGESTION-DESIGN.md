@@ -1377,3 +1377,30 @@ No wider application redesign. Step 4's functional design (pause handling, held-
 - *Configuration after acceptance (owner-approved).* `holdNewRows` removed: valid new transactions now import automatically. `autoConfirm` and `dailySuccess` stay on during supervision. The previous configuration is saved in the evidence store.
 - *Next.* Production deployment per the accepted plan above (every production action separately approved).
 
+
+**Production preparation (approved work package A+B+C, 23-12-2026; DEV only, production untouched).** Deployment kit: `deploy/broker-ingestion/README.md`.
+- *A. Read-only production check* (`prod-check.sql`).
+  - One pure-ASCII SELECT for the dashboard SQL editor. It works before and after the migrations.
+  - It reports the migration history, ingestion objects and per-portfolio checksums. The content checksum leaves out ids, created_at and source_key and names assets by ticker, because production's IBKR ids differ from DEV's.
+  - It also lists rows created since 26-09-2026, IBKR rows after 25-09, the pre-C15 zero shape, the `mirror_settle_to_cash` check, assets and function checksums.
+  - It prints no secrets, notes or full account numbers.
+  - Expected values come from DEV's 16-12 backup (DEV and production were aligned on 25-09, and DEV had no new transactions until 16-12).
+- *B. Production mode* (`tools/ibkr-automation/environment.ts`; README "Production mode").
+  - `"environment": "PROD"` needs an absolute owner-only `envFile` and the exact `expectedDbHost`.
+  - Refused: a URL that is not https, any other or similar-looking host, a DEV host, a missing key or report store, production settings in a DEV configuration, and `.env.local` as a production env file.
+  - DEV behaviour is unchanged.
+  - `HOLDINGSHUB_CONFIG_DIR` (absolute) selects the settings folder for the tools and both credential scripts.
+  - Notifications are titled "HoldingsHub DEV" or "HoldingsHub PROD".
+  - `install.sh --prod` adds drop-ins (settings folder, "(PROD)" labels), is refused on the DEV host, and never enables timers; a DEV install is refused on the production host.
+  - Tests: 8 unit tests (7 of 7 mutations caught), 12 notifier and fetcher tests (66 of 66 and 95 of 95 pass), and refusal checks of the real tools.
+- *C. Migrations, rehearsal and rollback.*
+  - Six atomic apply scripts carry the Supabase CLI's own statement split (taken from a real `supabase migration up`; checked against the committed files) as base64 with an md5. Each checks its order, records the CLI-format history row and verifies its objects and EXECUTE grants.
+  - A separate rehearsal Supabase stack on DEV (ports 554xx) restores a production backup without touching DEV's database. It turns off automatic grants so the backup's own grants are reproduced exactly.
+  - `rollback/changes-since.sql` lists everything created since a backup, plus per-portfolio/year checksums that reveal edits and deletions, before any restore.
+  - Rollback order: stop automation; code only; targeted repair; restore only after the export and the owner's decision.
+  - Stand-in test (DEV backup of 16-12): the restore had no unexpected errors. CLI-applied and script-applied schemas are identical to DEV's. Transactions were byte-identical before and after. Every misuse was refused with nothing changed (out of order, repeated, damaged, mid-way failure). Old-style insert, edit and delete work under the new schema.
+- *Owner actions needed next.*
+  1. Run `prod-check.sql` and the host facts (Phase 0).
+  2. Take a production backup (Phase 1) and copy it to DEV for the real rehearsal (Phase 2).
+
+  Production data-preparation scripts are written only from those facts.

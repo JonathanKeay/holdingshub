@@ -377,5 +377,23 @@ except Exception:
 check("fetch CLI --json: last line is JSON, permanent failure exit 2 without credentials",
       r.returncode == 2 and j.get("ok") is False and j.get("kind") == "permanent", r.stdout + r.stderr)
 
+# ---------------------------------------------------------------- settings folder (production preparation)
+ALT = os.path.join(T, "prod-conf")
+probe = "import importlib.util,sys;s=importlib.util.spec_from_file_location('f',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.CONF_DIR_OK, m.CRED, m.QUERIES)"
+r = subprocess.run([sys.executable, "-I", "-B", "-c", probe, os.path.join(TOOLS, "ibkr_flex_fetch.py")], env=dict(ENV, HOLDINGSHUB_CONFIG_DIR=ALT), capture_output=True, text=True, timeout=60)
+check("settings folder: the fetcher reads HOLDINGSHUB_CONFIG_DIR", r.stdout.split() == ["True", os.path.join(ALT, "ibkr-flex.env"), os.path.join(ALT, "ibkr-flex-queries.env")], r.stdout + r.stderr)
+r = subprocess.run([sys.executable, "-I", "-B", "-c", probe, os.path.join(TOOLS, "ibkr_flex_fetch.py")], env=ENV, capture_output=True, text=True, timeout=60)
+check("settings folder: default unchanged (~/.config/holdingshub-dev)", r.stdout.split()[1:2] == [os.path.join(HOME, ".config", "holdingshub-dev", "ibkr-flex.env")], r.stdout + r.stderr)
+r = subprocess.run([sys.executable, "-I", "-B", os.path.join(TOOLS, "ibkr_flex_fetch.py"), "--role", "v2", "--json"], env=dict(ENV, HOLDINGSHUB_CONFIG_DIR="relative/dir"),
+                   capture_output=True, text=True, timeout=60)
+try:
+    j = json.loads(r.stdout.strip().splitlines()[-1])
+except Exception:
+    j = {}
+check("settings folder: a relative HOLDINGSHUB_CONFIG_DIR is refused before any request", r.returncode == 2 and j.get("code") == "config_dir", r.stdout + r.stderr)
+r = subprocess.run(["bash", os.path.join(TOOLS, "set-ibkr-flex-credentials.sh")], env=dict(ENV, HOLDINGSHUB_CONFIG_DIR="relative/dir"), input="x\n",
+                   capture_output=True, text=True, timeout=60)
+check("settings folder: the credential script refuses a relative folder", r.returncode == 2, r.stdout + r.stderr)
+
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

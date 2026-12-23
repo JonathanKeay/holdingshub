@@ -161,7 +161,7 @@ code, res, calls, _ = fake_run(["test"], [OK])
 pn.API_URL = real_url
 check("send: credentials never sent to a host other than api.pushover.net", code == 2 and res["code"] == "unsafe_url" and not calls, str(res))
 real_post = pn.post_once
-def leaky(tok, user, message):
+def leaky(tok, user, message, title="HoldingsHub"):
     raise pn.NotifyError("permanent", "refused", f"server said {tok} / {user}")
 pn.post_once = leaky
 code, res, _, _ = fake_run(["test"], [])
@@ -208,6 +208,33 @@ for stdin, label in ((f"short\n{GOOD_U}\n", "short token"), (f"{GOOD_T}\nbad key
                      (f"{GOOD_T}\n{GOOD_T}\n", "identical token and key")):
     r = sh(stdin)
     check(f"credential script rejects {label}, nothing saved", r.returncode != 0 and not os.path.exists(p), r.stdout)
+
+# ---------------------------------------------------------------- environment label and settings folder (production preparation)
+write_creds(f"PUSHOVER_APP_TOKEN={TOK}\nPUSHOVER_USER_KEY={USER}\n")
+code, res, calls, _ = fake_run(["action_new_asset", "--broker", "IBKR", "--env", "PROD"], [OK])
+check("label: --env PROD titles the message 'HoldingsHub PROD', message unchanged", code == 0 and calls and calls[0][1].get("title") == ["HoldingsHub PROD"]
+      and calls[0][1].get("message") == [pn.render("action_new_asset", broker="IBKR")], str(res))
+code, res, calls, _ = fake_run(["action_new_asset", "--broker", "IBKR", "--env", "DEV"], [OK])
+check("label: --env DEV titles the message 'HoldingsHub DEV'", code == 0 and calls and calls[0][1].get("title") == ["HoldingsHub DEV"], str(res))
+code, res, calls, _ = fake_run(["action_new_asset", "--broker", "IBKR", "--env", "prod"], [OK])
+check("label: any other environment is refused before sending", code == 2 and res.get("code") == "bad_arguments" and not calls, str(res))
+r = py("daily_success", "--broker", "IBKR", "--date", "2026-12-23", "--env", "PROD", "--dry-run", "--json")
+j = json.loads(r.stdout.strip().splitlines()[-1]) if r.stdout.strip() else {}
+check("label: dry run shows the labelled title", r.returncode == 0 and j.get("title") == "HoldingsHub PROD", r.stdout + r.stderr)
+ALT = os.path.join(T, "prod-conf")
+env_alt = dict(ENV, HOLDINGSHUB_CONFIG_DIR=ALT)
+r = subprocess.run(["bash", os.path.join(TOOLS, "set-pushover-credentials.sh")], env=env_alt, input=f"{GOOD_T}\n{GOOD_U}\n", capture_output=True, text=True, timeout=60)
+check("settings folder: credential script writes to HOLDINGSHUB_CONFIG_DIR (600 in 700)", r.returncode == 0 and os.path.exists(os.path.join(ALT, "pushover.env"))
+      and stat.S_IMODE(os.stat(os.path.join(ALT, "pushover.env")).st_mode) == 0o600 and stat.S_IMODE(os.stat(ALT).st_mode) == 0o700, r.stdout + r.stderr)
+r = subprocess.run([sys.executable, "-I", "-B", "-c", "import importlib.util,sys;s=importlib.util.spec_from_file_location('p',sys.argv[1]);m=importlib.util.module_from_spec(s);s.loader.exec_module(m);print(m.CRED)",
+                    os.path.join(TOOLS, "pushover_notify.py")], env=env_alt, capture_output=True, text=True, timeout=60)
+check("settings folder: the notifier reads HOLDINGSHUB_CONFIG_DIR/pushover.env", r.stdout.strip() == os.path.join(ALT, "pushover.env"), r.stdout + r.stderr)
+r = subprocess.run([sys.executable, "-I", "-B", os.path.join(TOOLS, "pushover_notify.py"), "action_new_asset", "--broker", "IBKR", "--json"],
+                   env=dict(ENV, HOLDINGSHUB_CONFIG_DIR="relative/dir"), capture_output=True, text=True, timeout=60)
+check("settings folder: a relative HOLDINGSHUB_CONFIG_DIR is refused (exit 2), nothing sent", r.returncode == 2 and "absolute" in r.stdout + r.stderr, r.stdout + r.stderr)
+r = subprocess.run(["bash", os.path.join(TOOLS, "set-pushover-credentials.sh")], env=dict(ENV, HOLDINGSHUB_CONFIG_DIR="relative/dir"), input=f"{GOOD_T}\n{GOOD_U}\n",
+                   capture_output=True, text=True, timeout=60)
+check("settings folder: the credential script refuses a relative folder", r.returncode == 2, r.stdout + r.stderr)
 
 print(f"\n{sum(results)}/{len(results)} passed")
 sys.exit(0 if all(results) else 1)

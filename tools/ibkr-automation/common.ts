@@ -1,6 +1,7 @@
 // Shared helpers of the IBKR automation command-line tools (observe.ts,
 // run.ts). Moved unchanged from observe.ts (Step 5), plus the job lock and
-// the job state file. DEV only.
+// the job state file. DEV by default; production only with an explicit PROD
+// configuration (environment.ts: named owner-only env file and exact database host).
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- a command-line tool reading JSON configuration, fetcher results and its own records */
 import { readFileSync, lstatSync, openSync, writeSync, closeSync, fsyncSync, chmodSync, renameSync, constants as fsc, existsSync } from 'node:fs';
@@ -9,12 +10,15 @@ import { spawnSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { configDir, envFileFor, resolveTarget, type AutomationEnvironment, type Target } from './environment';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 export const REPO = path.resolve(HERE, '../..');
 export const FETCHER = path.join(REPO, 'tools/broker-retrieval/ibkr_flex_fetch.py');
-export const DEV_HOSTS = new Set(['127.0.0.1', 'localhost', '172.16.20.223']);
-export const DEFAULT_CONFIG = path.join(os.homedir(), '.config/holdingshub-dev/ibkr-automation.json');
+const CONF = configDir(process.env, os.homedir());
+/** The owner-only settings folder (HOLDINGSHUB_CONFIG_DIR, else ~/.config/holdingshub-dev); refused when relative. */
+export function settingsDir(): string { if (CONF.ok === false) refuse(CONF.message); return CONF.dir; }
+export const DEFAULT_CONFIG = CONF.ok ? path.join(CONF.dir, 'ibkr-automation.json') : '';
 export const FETCH_TIMEOUT_MS = 15 * 60 * 1000;
 
 export const EXIT = { passed: 0, refused: 2, pause: 3, stop: 4 } as const;
@@ -49,10 +53,15 @@ export type Config = { ownerUserId: string; portfolios: { id: string; importName
   /** Step 5: send a daily success message (supervision period only). */
   dailySuccess: boolean;
   /** Step 6: hold new transactions for the owner's review until the first genuine automatic insertion has been watched. */
-  holdNewRows: boolean };
+  holdNewRows: boolean;
+  /** Production preparation: DEV (default) or PROD, with PROD's named env file and exact database host (environment.ts). */
+  environment: AutomationEnvironment; envFile: string | null; expectedDbHost: string | null;
+  /** Folder the fetcher saves reports in before they are stored (default: the fetcher's own); absolute, owner-only. */
+  fetchDir: string | null };
 export const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function loadConfig(file: string): Config {
+  if (!file) settingsDir(); // refuses: HOLDINGSHUB_CONFIG_DIR is not absolute
   let c: any;
   try { c = JSON.parse(ownerOnlyFile(file, 'The configuration file')); } catch (e) { refuse(`the configuration file is not valid JSON (${(e as Error).message}).`); }
   if (!c || typeof c !== 'object' || !UUID_RE.test(String(c.ownerUserId ?? ''))) refuse('the configuration needs ownerUserId (a user id).');
@@ -64,22 +73,33 @@ export function loadConfig(file: string): Config {
   if (c.autoConfirm !== undefined && typeof c.autoConfirm !== 'boolean') refuse('autoConfirm must be true or false.');
   if (c.dailySuccess !== undefined && typeof c.dailySuccess !== 'boolean') refuse('dailySuccess must be true or false.');
   if (c.holdNewRows !== undefined && typeof c.holdNewRows !== 'boolean') refuse('holdNewRows must be true or false.');
+  if (c.environment !== undefined && c.environment !== 'DEV' && c.environment !== 'PROD') refuse('environment must be "DEV" or "PROD".');
+  for (const k of ['envFile', 'expectedDbHost', 'fetchDir']) {
+    if (c[k] !== undefined && (typeof c[k] !== 'string' || c[k] === '')) refuse(`${k} must be a non-empty string.`);
+  }
+  if (c.fetchDir !== undefined && !path.isAbsolute(c.fetchDir)) refuse('fetchDir must be an absolute path.');
   return { ownerUserId: c.ownerUserId, portfolios: c.portfolios.map((p: any) => ({ id: p.id, importName: p.importName })), stateDir: c.stateDir,
-    autoConfirm: c.autoConfirm === true, dailySuccess: c.dailySuccess === true, holdNewRows: c.holdNewRows === true };
+    autoConfirm: c.autoConfirm === true, dailySuccess: c.dailySuccess === true, holdNewRows: c.holdNewRows === true,
+    environment: c.environment ?? 'DEV', envFile: c.envFile ?? null, expectedDbHost: c.expectedDbHost ?? null, fetchDir: c.fetchDir ?? null };
 }
 
-export function devEnv(): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const line of readFileSync(path.join(REPO, '.env.local'), 'utf8').split(/\r?\n/)) {
-    const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/.exec(line);
-    if (m) env[m[1]] = m[2].replace(/^(['"])(.*)\1$/, '$2');
+/**
+ * The database and report store for this configuration (environment.ts):
+ * DEV reads the repository's .env.local and must reach the local DEV stack;
+ * PROD reads its named owner-only env file and must reach exactly the
+ * configured production host. Refuses anything else. Values are never printed.
+ */
+export function targetEnv(config: Config): Target {
+  const f = envFileFor(config, REPO);
+  if (f.ok === false) refuse(f.message);
+  let text: string;
+  if (config.environment === 'PROD') text = ownerOnlyFile(f.file, 'The production environment file');
+  else {
+    try { text = readFileSync(f.file, 'utf8'); } catch { refuse(`${f.file} cannot be read.`); }
   }
-  const url = env.SUPABASE_URL || env.NEXT_PUBLIC_SUPABASE_URL;
-  if (!url || !env.SUPABASE_SERVICE_ROLE_KEY) refuse('.env.local has no SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY.');
-  let host = '';
-  try { host = new URL(url).hostname; } catch { refuse('the database URL in .env.local is not a URL.'); }
-  if (!DEV_HOSTS.has(host)) refuse('the database in .env.local is not the local DEV stack.');
-  return { url, key: env.SUPABASE_SERVICE_ROLE_KEY, store: env.HOLDINGSHUB_REPORT_STORE ?? '' };
+  const t = resolveTarget(config, f.file, text);
+  if (t.ok === false) refuse(t.message);
+  return t.target;
 }
 
 export const sha256 = (b: Uint8Array) => createHash('sha256').update(b).digest('hex');
@@ -104,8 +124,9 @@ export type FetchResult =
   | { ok: false; kind: string; code: string; message: string };
 
 /** The accepted fetcher, one role. Its last stdout line is a JSON result (no secrets, no report content). */
-export function fetchRole(role: 'v2' | 'control'): FetchResult {
-  const r = spawnSync('python3', ['-I', FETCHER, '--role', role, '--json'], { encoding: 'utf8', timeout: FETCH_TIMEOUT_MS });
+export function fetchRole(role: 'v2' | 'control', fetchDir: string | null = null): FetchResult {
+  const outDir = fetchDir ? ['--out-dir', path.join(fetchDir, role)] : [];
+  const r = spawnSync('python3', ['-I', FETCHER, '--role', role, ...outDir, '--json'], { encoding: 'utf8', timeout: FETCH_TIMEOUT_MS });
   const last = (r.stdout ?? '').trim().split('\n').pop() ?? '';
   try {
     const j = JSON.parse(last);

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Store the Pushover application token + user key for HoldingsHub automation notifications.
 # - Input is NOT echoed and never appears in shell history or on a command line.
-# - Written to ~/.config/holdingshub-dev/pushover.env (dir 700, file 600), outside Git.
+# - Written to $HOLDINGSHUB_CONFIG_DIR (default ~/.config/holdingshub-dev)/pushover.env (dir 700, file 600), outside Git.
 # Run this yourself in a normal SSH terminal (not through Claude).
 set -euo pipefail
 umask 077
 
-DIR="$HOME/.config/holdingshub-dev"
+DIR="${HOLDINGSHUB_CONFIG_DIR:-$HOME/.config/holdingshub-dev}"
+case "$DIR" in /*) ;; *) echo "HOLDINGSHUB_CONFIG_DIR must be an absolute path." >&2; exit 2 ;; esac
 FILE="$DIR/pushover.env"
 mkdir -p "$DIR"
 chmod 700 "$DIR"
