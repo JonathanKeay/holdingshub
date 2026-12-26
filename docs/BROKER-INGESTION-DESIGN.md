@@ -1453,3 +1453,39 @@ No wider application redesign. Step 4's functional design (pause handling, held-
   - A failure injected into the last of the eight scripts rolled everything back, migrations and correction included, and restarted the app; a genuine run afterwards reached the rehearsed state.
   - Block 3 passed: the build gets the production env without the database password, the report-store line is never duplicated, and a re-run or an unexpected commit is handled.
   - Blocks 5 and 6 passed.
+
+**PRODUCTION DEPLOYMENT COMPLETED (26-12-2026; accepted by the owner the same day).** The owner ran every production command; DEV had no production access.
+- *Before the window.*
+  - DEV automation since 23-12 was clean: binding reconciliations OK, no holds or pauses, health checks OK.
+  - Five new IBKR rows had arrived: the two 22-12 FX rows that the rehearsal deferred, plus a dividend, its withholding tax and an FX row dated 23-12. None of this invalidated the rehearsal.
+  - The data scripts and DEV's three automation settings files were copied through PVE-Home (`pct pull`/`pct push`); all 8 files were verified identical.
+- *Adjustments on the day.* Neither changed the code, the database scripts or any safeguard.
+  - Production was running `22e8269` (the price-streamer watchlist fix), not `bca5119`. `22e8269` is an ancestor of the deployment commit `5a68e13`, and its streamer code is byte-identical there; its app code is identical to the rehearsed `bca5119`. So the rollback evidence applies unchanged, with `22e8269` as the rollback target.
+  - Seven untracked owner scripts (`*.mjs`) in `/opt/holdingshub` were left untouched. None collides with a tracked path.
+  - Passing the database password through `PGPASSWORD` failed, so psql and pg_dump prompted for it at each connection instead.
+- *Block 1 (prepare):* OK. Kit at `5a68e13` verified, and production's IBKR data and schema exactly as rehearsed. Automation settings written in `~/.config/holdingshub-prod`.
+- *Block 2 (window start 13:59:30 UTC):* OK.
+  - Backup `prod-20261226T135930Z.dump` was verified (sha256 `629b6191…`).
+  - The six migrations, the pre-C15 correction and the IBKR portfolio setup were applied in one transaction, and every result line matched the rehearsal.
+  - The correction summary was `144 | 0 | 1875`: 134 FX-rate fields plus 8 transfer cash values (142 rows), and 10 rows that were already blank.
+- *Block 3:* OK. Commit `5a68e13`, new build, report-store setting added, both services active, health 200. The owner checked the overview.
+- *Block 4 (catch-up):*
+  - SNDK was created (USD). The preview showed 44 new and 135 linked (historical matches), with 0 review and 0 deferred.
+  - The 141 to 135 difference is IBKR's rolling 365-day window, now 26-12-2025 to 25-12-2026. It no longer includes the 6 rows dated 23-12-2025, which stay as they are (unkeyed, duplicate-safe).
+  - The Import page first showed "Pre-import checks failed". That was the stored result of the retrieval made before SNDK existed, not of the plan on screen. A fresh observe then passed (projected reconciliation OK as at 25-12-2026), and the owner confirmed: Done.
+- *Block 5:* OK.
+  - Observe passed all 11 gates: already imported 179, new 0, deferred 0, projected reconciliation OK as at 25-12-2026, sub-penny residuals unchanged from DEV.
+  - The first production automatic attempt recorded `nothing_new` with a binding reconciliation equal to the projection.
+  - The post-deployment check was saved on production.
+- *Scheduler handover:*
+  - DEV: both timers disabled and stopped, `autoConfirm` removed from DEV's configuration (backup kept), and DEV auto mode now refuses. No job was running and the lock was free.
+  - Block 6 (production): settings verified (PROD, autoConfirm, first-insertion hold, daily success messages); the units point at the production settings; linger enabled; timers at 13:00, 16:00 and 20:00 UK plus the 21:00 health check. **Production IBKR automation is live; DEV no longer schedules.**
+
+**Follow-up items (recorded 26-12-2026; each needs the owner's approval where it changes anything).**
+1. *First genuine automatic production insertion:* verify the held first insertion, release it, then remove the one-time `holdNewRows` hold (owner approval).
+2. *Evidence transfer:* copy the remaining production backup (`prod-20261226T135930Z.dump`) and the deployment logs and checks from `~/prod-checks` to DEV's protected evidence store when the owner returns.
+3. *Notifications:* review the production automation notifications (daily success messages stay on until the owner decides).
+4. *Currency selector (new-asset confirmation):* simplify it to list GBP, USD and EUR first, keeping other currencies available if needed. Desirable.
+5. *Stale pre-import status on the Import page:* make clear that "Pre-import checks" is the last retrieval's result (with its time), not the plan on screen, so a result recorded before new assets were created is not mistaken for a failure. Desirable.
+6. *Trading 212 integration:* the next major development priority, reusing the IBKR ingestion infrastructure (report store, import route, preview and confirm, automation, reconciliation, notifications) wherever possible, with Trading 212 rules isolated in its own adapter.
+- Also due now that deployment is done, previously deferred by the owner: the review of the DEV Supabase CLI access token, which gives management access to production.

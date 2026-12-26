@@ -8,7 +8,7 @@ Approvals:
 - Rehearsal results and kit accepted: 23-12-2026.
 - Pre-C15 correction of the 142 IBKR rows approved: 23-12-2026, using exactly the rehearsed
   guarded scripts.
-- **The deployment window is not yet approved. Nothing here starts until it is.**
+- Deployment window approved and **deployment COMPLETED: 26-12-2026** (window start 13:59:30 UTC), commit `5a68e13`, all six blocks OK. This runbook is as run on that day (production baseline `22e8269`; psql/pg_dump prompt for the password).
 
 This committed copy uses placeholders: `<project-ref>`, `<pooler-host>`,
 `<production-owner-user-id>`, `<isa-portfolio-id>`, `<trd-portfolio-id>`, `<deploy-commit>`.
@@ -56,11 +56,10 @@ eToro imports are fine.
 
 ```
 export DB='postgresql://postgres.<project-ref>@<pooler-host>:5432/postgres?sslmode=require'
-read -rsp 'Production database password (1Password): ' PGPASSWORD; echo; export PGPASSWORD
+unset PGPASSWORD   # psql and pg_dump ask for the password themselves (1Password)
 ```
 
-The password stays in this terminal's memory only. Close the terminal or run `unset PGPASSWORD`
-at the end.
+The password is never stored: psql and pg_dump ask for it at each connection.
 
 ## Block 1: prepare (the app keeps running)
 
@@ -72,7 +71,8 @@ EXPECT=<deploy-commit>
 P=~/prod-checks; K=$P/kit/deploy/broker-ingestion; CFG=~/.config/holdingshub-prod
 cd /opt/holdingshub && git --no-optional-locks fetch -q origin || stop "git fetch failed"
 [ "$(git rev-parse refs/remotes/origin/legacy-baseline-2026-09-11)" = "$EXPECT" ] || stop "GitHub's branch is not the expected deployment commit"
-[ "$(git rev-parse HEAD)" = "$(git rev-parse bca5119^{commit})" ] || stop "production is not running bca5119"
+[ "$(git rev-parse HEAD)" = "$(git rev-parse 22e8269^{commit})" ] || stop "production is not running 22e8269"
+echo "Untracked files in /opt/holdingshub (left exactly as they are):"; git ls-files --others --exclude-standard -z | xargs -0 -r ls -ld --time-style='+%d-%m-%Y %H:%M' | awk '{print "  " $6, $7, $8}'
 install -d -m 700 $P && rm -rf $P/kit && install -d -m 700 $P/kit || stop "kit folder"
 git archive "$EXPECT" deploy/broker-ingestion | tar -x -C $P/kit || stop "kit extraction"
 (cd $K/migrations && sha256sum -c --quiet SHA256SUMS) || stop "migration script checksums"
@@ -85,6 +85,7 @@ chmod 700 $P/prod-data && chmod 600 $P/prod-data/*
 14b22323f3a46478f8f25df174d948c0338d288e8c37287f4b4c7c2392e586e7  prod-check-20261223T145925Z.csv
 SUMS
 echo "Kit and data verified (commit $EXPECT)."
+echo "Database password (read-only check):"
 psql "$DB" -X -q --csv -v ON_ERROR_STOP=1 --single-transaction -c "set transaction read only" -f $K/prod-check.sql -o $P/prod-check-block1.csv || stop "read-only check failed (password?)"
 ibkr() { grep -E '^(2|3|9|10),|IBKR' "$1"; }
 diff <(ibkr $P/prod-data/prod-check-20261223T145925Z.csv) <(ibkr $P/prod-check-block1.csv) > /dev/null || stop "production's IBKR data or schema changed since 23-12 (the rehearsal must be repeated)"
@@ -130,19 +131,21 @@ reopen() { sudo systemctl start holdingshub-prod holdingshub-prices; }
 unchanged() { reopen; echo; echo "STOPPED: $*"; echo "Nothing in the database was changed and the app has been restarted. Send Claude $LOG."; exit 1; }
 stop() { echo; echo "STOPPED: $*"; echo "The app is still closed. Send Claude $LOG."; exit 1; }
 sudo -v || { echo "STOPPED: sudo"; exit 1; }
-echo "== Window start $T UTC (the 'since' time for any rollback)"
+echo "== Window start $T UTC (the 'since' time for any rollback). The database password is asked 3 times: backup, check, apply."
 sudo systemctl stop holdingshub-prod holdingshub-prices || unchanged "could not stop the services"
 umask 077
+echo "Database password (1 of 3, backup):"
 pg_dump "$DB" --format=custom --schema=public --schema=auth --schema=supabase_migrations --file=prod-$T.dump || unchanged "backup failed"
 sha256sum prod-$T.dump | tee prod-$T.dump.sha256
 L=$(pg_restore --list prod-$T.dump) || unchanged "the backup cannot be read"
 [ "$(grep -c 'TABLE DATA public ' <<<"$L")" = 10 ] && grep -q 'TABLE DATA public transactions ' <<<"$L" \
   && grep -q 'TABLE DATA auth users ' <<<"$L" && grep -q 'TABLE DATA supabase_migrations schema_migrations ' <<<"$L" || unchanged "the backup is incomplete"
 echo "Backup verified: prod-$T.dump"
+echo "Database password (2 of 3, read-only check):"
 psql "$DB" -X -q --csv -v ON_ERROR_STOP=1 --single-transaction -c "set transaction read only" -f $K/prod-check.sql -o prod-check-pre-$T.csv || unchanged "read-only check failed"
 ibkr() { grep -E '^(2|3|9|10),|IBKR' "$1"; }
 diff <(ibkr prod-data/prod-check-20261223T145925Z.csv) <(ibkr prod-check-pre-$T.csv) > /dev/null || unchanged "production's IBKR data or schema changed since 23-12"
-echo "IBKR data and schema exactly as rehearsed. Applying the 6 migrations, the pre-C15 correction and the setup (one transaction)..."
+echo "IBKR data and schema exactly as rehearsed. Database password (3 of 3) to apply the 6 migrations, the pre-C15 correction and the setup (one transaction):"
 psql "$DB" -X -q -At -F ' | ' -v ON_ERROR_STOP=1 --single-transaction \
   -f $K/migrations/apply-20261217090000.sql -f $K/migrations/apply-20261218090000.sql -f $K/migrations/apply-20261219090000.sql \
   -f $K/migrations/apply-20261220090000.sql -f $K/migrations/apply-20261221090000.sql -f $K/migrations/apply-20261222090000.sql \
@@ -159,7 +162,6 @@ diff <(tail -n 9 apply-$T.out | sed -E 's/^144 \| 0 \| [0-9]+$/144 | 0 | N/') - 
 IBKR ISA STK | IBKR:U...868 | 2026-09-25
 IBKR TRD STK | IBKR:U...190 | 2026-09-25
 EXPECTED
-psql "$DB" -X -q --csv -v ON_ERROR_STOP=1 --single-transaction -c "set transaction read only" -f $K/prod-check.sql -o prod-check-db-$T.csv || stop "post-change read-only check failed"
 echo; echo "BLOCK 2 OK: backup verified, 6 migrations + pre-C15 correction (142 rows) + IBKR setup applied. Continue with Block 3 (the app is still closed)."
 BLOCK
 ```
@@ -176,9 +178,9 @@ cd /opt/holdingshub || stop "repository"
 sudo -v || stop "sudo"
 [ -z "$(git status --porcelain --untracked-files=no)" ] || stop "local changes in /opt/holdingshub"
 B=$(cat .next/BUILD_ID) || stop "no current build"
-if [ "$(git rev-parse HEAD)" = "$(git rev-parse bca5119^{commit})" ]; then
-  install -d -m 700 ~/holdingshub-rollback && cp -a .next ~/holdingshub-rollback/next-bca5119-$B || stop "rollback copy of the current build"
-  echo "Rollback copy: ~/holdingshub-rollback/next-bca5119-$B"
+if [ "$(git rev-parse HEAD)" = "$(git rev-parse 22e8269^{commit})" ]; then
+  install -d -m 700 ~/holdingshub-rollback && cp -a .next ~/holdingshub-rollback/next-22e8269-$B || stop "rollback copy of the current build"
+  echo "Rollback copy: ~/holdingshub-rollback/next-22e8269-$B"
   git checkout -q --detach "$EXPECT" || stop "checkout"
 elif [ "$(git rev-parse HEAD)" = "$EXPECT" ]; then
   echo "Re-run: already on the deployment commit; the rollback copy was made on the first run."; B=
@@ -221,8 +223,9 @@ Import page's "latest retrieved report".
    - **adopt** about 141;
    - **new** at least 39 (more only if IBKR has activity after 22-12);
    - **deferred**: only not-yet-final FX rows.
-3. **If so, press Confirm.** The result must be **complete**.
-4. **Otherwise**, don't confirm: send Claude a screenshot.
+3. **If new assets were created in step 1, run step 1 again first.** The "Pre-import checks" line on the page shows the last retrieval's result, which was recorded before the asset existed. Then press **Preview latest report** again: the line must read "passed".
+4. **If so, press Confirm.** The result must be **complete**.
+5. **Otherwise**, don't confirm: send Claude a screenshot.
 
 ## Block 5: verify, then wait for Claude
 
@@ -232,11 +235,12 @@ set -uo pipefail
 P=~/prod-checks; T=$(date -u +%Y%m%dT%H%M%SZ); export HOLDINGSHUB_CONFIG_DIR=$HOME/.config/holdingshub-prod
 cd /opt/holdingshub || exit 1
 node_modules/.bin/tsx tools/ibkr-automation/observe.ts > $P/observe-2-$T.txt 2>&1; echo "observe exit $?"
-grep -E 'projected_reconciliation|^Residual|PROPOSED OUTCOME' $P/observe-2-$T.txt
+grep -E '^\s*\[|^Residual|PROPOSED OUTCOME' $P/observe-2-$T.txt
 node_modules/.bin/tsx tools/ibkr-automation/run.ts --auto --dry-notify > $P/attempt-1-$T.txt 2>&1; echo "first attempt exit $?"
-tail -n 6 $P/attempt-1-$T.txt
+tail -n 8 $P/attempt-1-$T.txt
+echo "Database password (post-deployment check):"
 psql "$DB" -X -q --csv -v ON_ERROR_STOP=1 --single-transaction -c "set transaction read only" -f $P/kit/deploy/broker-ingestion/prod-check.sql -o $P/prod-check-post-$T.csv && echo "post-deployment check: $P/prod-check-post-$T.csv"
-echo; echo "BLOCK 5 DONE. Send Claude this output, then copy ~/prod-checks/*.log, *.out, *.txt, *.csv and the new prod-*.dump to DEV (PVE-Home). Wait for Claude before Block 6."
+echo; echo "BLOCK 5 DONE. Send Claude this output and wait for Claude before Block 6."
 BLOCK
 ```
 
@@ -258,13 +262,20 @@ bash -s <<'BLOCK'
 set -uo pipefail
 stop() { echo; echo "STOPPED: $*"; echo "Send Claude this output."; exit 1; }
 cd /opt/holdingshub || exit 1
+python3 - <<'PY' || stop "production automation settings"
+import json, os
+c = json.load(open(os.path.expanduser('~/.config/holdingshub-prod/ibkr-automation.json')))
+assert c.get('environment') == 'PROD' and c.get('autoConfirm') is True and c.get('holdNewRows') is True and c.get('dailySuccess') is True, c
+print('Settings: PROD, autoConfirm on, first-insertion hold on, daily success messages on')
+PY
 bash tools/ibkr-automation/systemd/install.sh --prod || stop "install"
+systemctl --user cat holdingshub-ibkr-auto.service holdingshub-ibkr-health.service | grep -c 'HOLDINGSHUB_CONFIG_DIR=%h/.config/holdingshub-prod' | grep -qx 2 || stop "the units do not point at the production settings"
 sudo loginctl enable-linger "$USER" || stop "linger"
 systemctl --user enable --now holdingshub-ibkr-auto.timer holdingshub-ibkr-health.timer || stop "enable timers"
 systemctl --user list-timers 'holdingshub-ibkr-*' --no-pager
 echo; echo "BLOCK 6 OK: production attempts at 13:00, 16:00 and 20:00 UK, health check at 21:00; messages titled 'HoldingsHub PROD'."
 BLOCK
-unset PGPASSWORD DB
+unset DB
 ```
 
 ## Afterwards
@@ -281,7 +292,7 @@ unset PGPASSWORD DB
 1. **Stop automation:**
    `systemctl --user disable --now holdingshub-ibkr-auto.timer holdingshub-ibkr-health.timer`.
 2. **Code only.**
-   - Run `git checkout --detach bca5119`.
+   - Run `git checkout --detach 22e8269` (production's code before the deployment; its app code is identical to the rehearsed bca5119, only the price streamer differs).
    - Restore the `.next` copy named in the Block 3 log (or run `npm run build` with the env).
    - Then `sudo systemctl restart holdingshub-prod holdingshub-prices`.
    - Rehearsed: production's current code reads the migrated database with identical figures

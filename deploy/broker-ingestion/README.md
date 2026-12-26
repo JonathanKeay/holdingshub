@@ -147,7 +147,8 @@ Tested on 23-12-2026 with the DEV backup of 16-12-2026 as a stand-in:
 on the real production backup. It groups the deployment into six self-checking blocks, and the
 database step runs in one all-or-nothing transaction. The blocks were tested as written against
 a fresh restore of the production backup, including an injected failure. Approved 23-12-2026:
-the rehearsal, the kit and the pre-C15 correction. The deployment window is not yet approved.
+the rehearsal, the kit and the pre-C15 correction. **Deployed to production on 26-12-2026; all six
+blocks OK** (see the deployment record in `docs/BROKER-INGESTION-DESIGN.md`).
 
 ## Rehearsal on the production backup (23-12-2026)
 
